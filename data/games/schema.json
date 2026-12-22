@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Pris Game Catalog",
+  "type": "object",
+  "required": ["version", "games"],
+  "properties": {
+    "version": { "type": "integer", "minimum": 1 },
+    "games": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["id", "name", "rules"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "name": { "type": "string", "minLength": 1 },
+          "rules": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "required": ["kind", "value"],
+              "properties": {
+                "kind": { "enum": ["process", "windowClass", "fuzzyCaption", "uwpPackage"] },
+                "value": { "type": "string", "minLength": 1 }
+              }
+            }
+          },
+          "overrides": {
+            "type": "object",
+            "properties": {
+              "preferredCaptureMode": { "type": ["string", "null"] },
+              "preRollSec": { "type": ["integer", "null"], "minimum": 0 },
+              "postRollSec": { "type": ["integer", "null"], "minimum": 0 },
+              "openGlFallback": { "type": ["boolean", "null"] }
+            }
+          }
+        }
+      }
+    }
+  }
+}

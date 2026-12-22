@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "entries": [
+    { "executable": "chrome.exe", "reason": "web browser" },
+    { "executable": "msedge.exe", "reason": "web browser" },
+    { "executable": "firefox.exe", "reason": "web browser" },
+    { "executable": "Discord.exe", "reason": "chat client" },
+    { "executable": "steamwebhelper.exe", "reason": "launcher helper" },
+    { "executable": "obs64.exe", "reason": "recording software" },
+    { "executable": "Medal.exe", "reason": "recording software" },
+    { "executable": "explorer.exe", "reason": "Windows shell" },
+    { "executable": "Code.exe", "reason": "code editor" },
+    { "executable": "Taskmgr.exe", "reason": "system utility" }
+  ]
+}

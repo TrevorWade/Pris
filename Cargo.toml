@@ -1,0 +1,38 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/pris-ipc",
+    "crates/pris-media",
+    "crates/pris-tracker",
+    "crates/pris-overlay",
+    "crates/pris-share",
+    "crates/pris-daemon",
+    "apps/desktop/src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
+futures-util = "0.3"
+rand = "0.8"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = "0.26"
+tracing = "0.1"
+tracing-appender = "0.2"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+ts-rs = { version = "10", features = ["serde-compat"] }
+pris-ipc = { path = "crates/pris-ipc" }
+pris-media = { path = "crates/pris-media" }
+pris-tracker = { path = "crates/pris-tracker" }
+pris-overlay = { path = "crates/pris-overlay" }
+pris-share = { path = "crates/pris-share" }

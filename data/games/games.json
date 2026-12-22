@@ -1,0 +1,56 @@
+{
+  "version": 1,
+  "games": [
+    {
+      "id": "cs2",
+      "name": "Counter-Strike 2",
+      "rules": [{ "kind": "process", "value": "cs2.exe" }],
+      "overrides": { "preferredCaptureMode": "wgc" }
+    },
+    {
+      "id": "valorant",
+      "name": "Valorant",
+      "rules": [{ "kind": "process", "value": "VALORANT-Win64-Shipping.exe" }],
+      "overrides": { "preferredCaptureMode": "wgc" }
+    },
+    {
+      "id": "league-of-legends",
+      "name": "League of Legends",
+      "rules": [{ "kind": "process", "value": "League of Legends.exe" }],
+      "overrides": { "preferredCaptureMode": "wgc" }
+    },
+    {
+      "id": "fortnite",
+      "name": "Fortnite",
+      "rules": [{ "kind": "process", "value": "FortniteClient-Win64-Shipping.exe" }],
+      "overrides": { "preferredCaptureMode": "wgc" }
+    },
+    {
+      "id": "minecraft",
+      "name": "Minecraft",
+      "rules": [
+        { "kind": "process", "value": "javaw.exe" },
+        { "kind": "fuzzyCaption", "value": "Minecraft" }
+      ],
+      "overrides": { "openGlFallback": true }
+    },
+    {
+      "id": "rocket-league",
+      "name": "Rocket League",
+      "rules": [{ "kind": "process", "value": "RocketLeague.exe" }],
+      "overrides": { "preferredCaptureMode": "wgc" }
+    },
+    {
+      "id": "apex-legends",
+      "name": "Apex Legends",
+      "rules": [{ "kind": "process", "value": "r5apex.exe" }],
+      "overrides": { "preferredCaptureMode": "wgc" }
+    },
+    {
+      "id": "overwatch-2",
+      "name": "Overwatch 2",
+      "rules": [{ "kind": "process", "value": "Overwatch.exe" }],
+      "overrides": { "preferredCaptureMode": "wgc" }
+    }
+  ]
+}

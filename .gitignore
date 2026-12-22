@@ -1,0 +1,40 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# Node / React / Tauri
+node_modules/
+dist/
+apps/desktop/src-tauri/target/
+apps/desktop/src-tauri/gen/schemas/
+
+# Stream Deck plugin build outputs
+plugins/stream-deck/dist/
+*.streamDeckPlugin
+
+# Local runtime & media files
+*.db
+*.db-wal
+*.db-shm
+*.log
+daemon.json
+*.mp4
+*.mkv
+*.tmp
+
+# Secrets & env
+.env
+.env.*
+*.pem
+*.pfx
+*.key
+
+# Local-only reverse-engineering notes (never push)
+docs/medal-rea-evidence.md
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/*
+!.vscode/extensions.json
+.idea/
