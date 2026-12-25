@@ -110,6 +110,14 @@ mod tests {
         ClipRecord::export_all_to(&out_dir).unwrap();
         BookmarkRecord::export_all_to(&out_dir).unwrap();
         ShareRecord::export_all_to(&out_dir).unwrap();
+        GameOverrideConfig::export_all_to(&out_dir).unwrap();
+        GameSummary::export_all_to(&out_dir).unwrap();
+        UpdateClipParams::export_all_to(&out_dir).unwrap();
+        AudioTrackEdit::export_all_to(&out_dir).unwrap();
+        TrimSegment::export_all_to(&out_dir).unwrap();
+        TrimClipParams::export_all_to(&out_dir).unwrap();
+        GenerateThumbnailParams::export_all_to(&out_dir).unwrap();
+        GenerateStoryboardParams::export_all_to(&out_dir).unwrap();
         PrisEvent::export_all_to(&out_dir).unwrap();
     }
 }

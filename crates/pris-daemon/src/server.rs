@@ -1,17 +1,23 @@
 use crate::db::Database;
 use crate::hotkey::HotkeyManager;
-use crate::recorder::{RecorderController, RecorderError, StartRecorderParams};
+use crate::recorder::{new_clip_id, RecorderController, RecorderError, StartRecorderParams};
 use crate::spawn_clip_hotkey;
 use crate::state_machine::{PinnedTarget, RecordingStateMachine};
+use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use pris_ipc::protocol::error_codes;
 use pris_ipc::{
-    extract_bearer_token, DaemonHealthResponse, DaemonStatusResponse, DaemonVersionResponse,
+    extract_bearer_token, ClipRecord, DaemonHealthResponse, DaemonStatusResponse,
+    DaemonVersionResponse, GameOverrideConfig, GenerateStoryboardParams, GenerateThumbnailParams,
     JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, PrisEvent, PrisSettings,
-    SaveClipParams, IPC_PROTOCOL_VERSION,
+    SaveClipParams, TrimClipParams, UpdateClipParams, IPC_PROTOCOL_VERSION,
 };
+use pris_media::mux::editor::{trim_and_mix_mp4, TrackGainEdit, TrimEditOptions};
+use pris_media::mux::inspect_mp4;
+use pris_media::mux::thumbnail::{generate_storyboard_jpeg, generate_thumbnail_jpeg};
 use serde::Deserialize;
 use serde_json::Value;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::net::{TcpListener, TcpStream};
@@ -29,6 +35,7 @@ pub struct AppState {
     pub version: String,
     pub started_at: Instant,
     pub db: Arc<Database>,
+    pub data_dir: PathBuf,
     pub recorder: Arc<dyn RecorderController>,
     pub events_tx: broadcast::Sender<PrisEvent>,
     pub shutdown_tx: watch::Sender<bool>,
@@ -194,12 +201,37 @@ async fn handle_connection(stream: TcpStream, peer: std::net::SocketAddr, state:
 struct ListClipsParams {
     limit: Option<u32>,
     offset: Option<u32>,
+    game_id: Option<String>,
+    search: Option<String>,
+    include_deleted: Option<bool>,
+    sort: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct GetClipParams {
     id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DeleteClipParams {
+    id: String,
+    #[serde(default)]
+    permanent: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RestoreClipParams {
+    id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateGameOverrideParams {
+    game_id: String,
+    overrides: GameOverrideConfig,
 }
 
 #[derive(Debug, Deserialize)]
@@ -272,6 +304,8 @@ fn dispatch_async(raw: String, state: Arc<AppState>, tx: mpsc::UnboundedSender<S
         "daemon.health"
         | "settings.get"
         | "settings.update"
+        | "settings.updateGameOverride"
+        | "settings.getGameOverrides"
         | "recorder.start"
         | "recorder.stop"
         | "recorder.saveClip"
@@ -280,7 +314,16 @@ fn dispatch_async(raw: String, state: Arc<AppState>, tx: mpsc::UnboundedSender<S
         | "audio.listProcessSessions"
         | "audio.setTrackGain"
         | "library.listClips"
-        | "library.getClip" => {
+        | "library.listGames"
+        | "library.getClip"
+        | "library.getClipTags"
+        | "library.updateClip"
+        | "library.deleteClip"
+        | "library.restoreClip"
+        | "library.trimClip"
+        | "library.generateThumbnail"
+        | "library.generateStoryboard"
+        | "library.importFolder" => {
             let method = req.method.clone();
             tokio::spawn(async move {
                 let res = tokio::task::spawn_blocking(move || dispatch_blocking(req, &state)).await;
@@ -481,10 +524,25 @@ fn dispatch_blocking(req: JsonRpcRequest, state: &AppState) -> JsonRpcResponse {
                 Ok(p) => p,
                 Err(err) => return JsonRpcResponse::err(id, err),
             };
+            let _ = state.db.prune_missing_files();
             let limit = params.limit.unwrap_or(50).min(500);
             let offset = params.offset.unwrap_or(0);
-            match state.db.list_clips(limit, offset) {
+            match state.db.list_clips_filtered(
+                limit,
+                offset,
+                params.game_id.as_deref(),
+                params.search.as_deref(),
+                params.include_deleted.unwrap_or(false),
+                params.sort.as_deref(),
+            ) {
                 Ok(clips) => to_ok_response(id, &clips),
+                Err(err) => JsonRpcResponse::err(id, JsonRpcError::internal(err.to_string())),
+            }
+        }
+        "library.listGames" => {
+            let _ = state.db.prune_missing_files();
+            match state.db.list_games_with_counts() {
+                Ok(games) => to_ok_response(id, &games),
                 Err(err) => JsonRpcResponse::err(id, JsonRpcError::internal(err.to_string())),
             }
         }
@@ -512,6 +570,513 @@ fn dispatch_blocking(req: JsonRpcRequest, state: &AppState) -> JsonRpcResponse {
                 Err(err) => JsonRpcResponse::err(id, JsonRpcError::internal(err.to_string())),
             }
         }
+        "library.getClipTags" => {
+            let params: GetClipParams = match parse_required_params(req.params, "library.getClipTags") {
+                Ok(p) => p,
+                Err(err) => return JsonRpcResponse::err(id, err),
+            };
+            match state.db.get_clip_tags(&params.id) {
+                Ok(tags) => to_ok_response(id, &tags),
+                Err(err) => JsonRpcResponse::err(id, JsonRpcError::internal(err.to_string())),
+            }
+        }
+        "library.updateClip" => {
+            let params: UpdateClipParams =
+                match parse_required_params(req.params, "library.updateClip") {
+                    Ok(p) => p,
+                    Err(err) => return JsonRpcResponse::err(id, err),
+                };
+            let clip = match state.db.update_clip(
+                &params.id,
+                params.title.as_deref(),
+                params.game_id.as_deref(),
+            ) {
+                Ok(Some(c)) => c,
+                Ok(None) => {
+                    return JsonRpcResponse::err(
+                        id,
+                        JsonRpcError::invalid_params(format!("Clip '{}' not found", params.id)),
+                    );
+                }
+                Err(err) => {
+                    return JsonRpcResponse::err(id, JsonRpcError::internal(err.to_string()));
+                }
+            };
+            let tags = match params.tags {
+                Some(new_tags) => match state.db.set_clip_tags(&params.id, &new_tags) {
+                    Ok(t) => t,
+                    Err(err) => {
+                        return JsonRpcResponse::err(id, JsonRpcError::internal(err.to_string()));
+                    }
+                },
+                None => match state.db.get_clip_tags(&params.id) {
+                    Ok(t) => t,
+                    Err(err) => {
+                        return JsonRpcResponse::err(id, JsonRpcError::internal(err.to_string()));
+                    }
+                },
+            };
+            to_ok_response(id, &serde_json::json!({ "clip": clip, "tags": tags }))
+        }
+        "library.deleteClip" => {
+            let params: DeleteClipParams =
+                match parse_required_params(req.params, "library.deleteClip") {
+                    Ok(p) => p,
+                    Err(err) => return JsonRpcResponse::err(id, err),
+                };
+            if params.permanent {
+                match state.db.hard_delete_clip(&params.id) {
+                    Ok(Some(file_path)) => {
+                        if let Err(err) = std::fs::remove_file(&file_path) {
+                            if err.kind() != std::io::ErrorKind::NotFound {
+                                warn!(path = %file_path, "Failed to remove deleted clip file: {err}");
+                            }
+                        }
+                        to_ok_response(
+                            id,
+                            &serde_json::json!({ "deleted": true, "permanent": true }),
+                        )
+                    }
+                    Ok(None) => to_ok_response(
+                        id,
+                        &serde_json::json!({ "deleted": false, "permanent": true }),
+                    ),
+                    Err(err) => JsonRpcResponse::err(id, JsonRpcError::internal(err.to_string())),
+                }
+            } else {
+                match state.db.soft_delete_clip(&params.id) {
+                    Ok(deleted) => to_ok_response(
+                        id,
+                        &serde_json::json!({ "deleted": deleted, "permanent": false }),
+                    ),
+                    Err(err) => JsonRpcResponse::err(id, JsonRpcError::internal(err.to_string())),
+                }
+            }
+        }
+        "library.restoreClip" => {
+            let params: RestoreClipParams =
+                match parse_required_params(req.params, "library.restoreClip") {
+                    Ok(p) => p,
+                    Err(err) => return JsonRpcResponse::err(id, err),
+                };
+            match state.db.restore_clip(&params.id) {
+                Ok(restored) => to_ok_response(id, &serde_json::json!({ "restored": restored })),
+                Err(err) => JsonRpcResponse::err(id, JsonRpcError::internal(err.to_string())),
+            }
+        }
+        "library.trimClip" => {
+            let params: TrimClipParams =
+                match parse_required_params(req.params, "library.trimClip") {
+                    Ok(p) => p,
+                    Err(err) => return JsonRpcResponse::err(id, err),
+                };
+            let src = match state.db.get_clip_any(&params.id) {
+                Ok(Some(c)) => c,
+                Ok(None) => {
+                    return JsonRpcResponse::err(
+                        id,
+                        JsonRpcError::invalid_params(format!("Clip '{}' not found", params.id)),
+                    );
+                }
+                Err(err) => {
+                    return JsonRpcResponse::err(id, JsonRpcError::internal(err.to_string()));
+                }
+            };
+            let settings = match state.db.load_or_init_settings() {
+                Ok(s) => s,
+                Err(err) => {
+                    return JsonRpcResponse::err(id, JsonRpcError::internal(err.to_string()));
+                }
+            };
+            let out_dir = Path::new(&src.file_path)
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    if !settings.clip_folder.trim().is_empty() {
+                        PathBuf::from(&settings.clip_folder)
+                    } else {
+                        state.data_dir.join("clips")
+                    }
+                });
+            if let Err(err) = std::fs::create_dir_all(&out_dir) {
+                return JsonRpcResponse::err(
+                    id,
+                    JsonRpcError::internal(format!("Failed to create output dir: {err}")),
+                );
+            }
+            let new_id = new_clip_id();
+            let dst_path = out_dir.join(format!("{new_id}.mp4"));
+
+            let edit_opts = TrimEditOptions {
+                start_ms: params.start_ms,
+                end_ms: params.end_ms,
+                segments: params
+                    .segments
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|s| (s.start_ms, s.end_ms))
+                    .collect(),
+                audio_edits: params
+                    .audio_edits
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|e| TrackGainEdit {
+                        track_id: e.track_id,
+                        gain_pct: e.gain_pct,
+                        muted: e.muted,
+                    })
+                    .collect(),
+                apply_mic_noise_gate: params.apply_mic_noise_gate.unwrap_or(false),
+                mic_noise_gate_threshold_db: params
+                    .mic_noise_gate_threshold_db
+                    .unwrap_or(settings.mic_noise_gate_threshold_db),
+            };
+
+            let summary = match trim_and_mix_mp4(Path::new(&src.file_path), &dst_path, &edit_opts) {
+                Ok(s) => s,
+                Err(err) => {
+                    return JsonRpcResponse::err(
+                        id,
+                        JsonRpcError::internal(format!("Trim/export failed: {err}")),
+                    );
+                }
+            };
+
+            let inspection = match inspect_mp4(&dst_path) {
+                Ok(i) => i,
+                Err(err) => {
+                    return JsonRpcResponse::err(
+                        id,
+                        JsonRpcError::internal(format!("Trimmed MP4 inspection failed: {err}")),
+                    );
+                }
+            };
+
+            let thumb_out = state
+                .data_dir
+                .join("cache")
+                .join("thumbs")
+                .join(format!("{new_id}-v2.jpg"));
+            if let Some(parent) = thumb_out.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let thumbnail_path = generate_thumbnail_jpeg(&dst_path, &thumb_out, None, 480)
+                .ok()
+                .map(|p| p.to_string_lossy().to_string());
+
+            let duration_ms = if summary.duration_ms > 0 {
+                summary.duration_ms
+            } else {
+                inspection.duration_ms
+            };
+            let vtrack = inspection.video_tracks.first();
+            let width = vtrack.map(|v| v.width).filter(|&w| w > 0).unwrap_or(src.width);
+            let height = vtrack.map(|v| v.height).filter(|&h| h > 0).unwrap_or(src.height);
+            let fps = vtrack
+                .map(|v| (v.avg_fps_x100 + 50) / 100)
+                .filter(|&f| f > 0)
+                .unwrap_or(src.fps);
+            let codec = vtrack
+                .map(|v| v.codec.clone())
+                .filter(|c| !c.is_empty())
+                .unwrap_or_else(|| src.codec.clone());
+            let audio_tracks_meta: Vec<Value> = inspection
+                .audio_tracks
+                .iter()
+                .map(|t| {
+                    serde_json::json!({
+                        "trackId": t.track_id,
+                        "name": t.handler_name,
+                        "sampleRate": t.sample_rate,
+                        "channels": t.channels,
+                        "codec": t.codec,
+                        "sampleCount": t.sample_count,
+                    })
+                })
+                .collect();
+            let audio_tracks_json =
+                serde_json::to_string(&audio_tracks_meta).unwrap_or_else(|_| "[]".to_string());
+            let size_bytes = std::fs::metadata(&dst_path)
+                .map(|m| m.len() as i64)
+                .unwrap_or(summary.bytes_written as i64);
+            let title = params
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("{} (Trim)", src.title));
+
+            let new_clip = ClipRecord {
+                id: new_id,
+                title,
+                file_path: dst_path.to_string_lossy().to_string(),
+                game_id: src.game_id,
+                session_id: src.session_id,
+                duration_ms: duration_ms as i64,
+                trigger_at_ms: 0,
+                pre_roll_ms: duration_ms as i64,
+                post_roll_ms: 0,
+                created_at: Utc::now().to_rfc3339(),
+                width,
+                height,
+                fps,
+                codec,
+                size_bytes,
+                thumbnail_path,
+                storyboard_path: None,
+                audio_tracks_json,
+                deleted_at: None,
+            };
+
+            if let Err(err) = state.db.insert_clip(&new_clip) {
+                return JsonRpcResponse::err(id, JsonRpcError::internal(err.to_string()));
+            }
+            let _ = state.events_tx.send(PrisEvent::ClipSaved {
+                clip_id: new_clip.id.clone(),
+                title: new_clip.title.clone(),
+                file_path: new_clip.file_path.clone(),
+                duration_ms,
+            });
+            to_ok_response(id, &new_clip)
+        }
+        "library.generateThumbnail" => {
+            let params: GenerateThumbnailParams =
+                match parse_required_params(req.params, "library.generateThumbnail") {
+                    Ok(p) => p,
+                    Err(err) => return JsonRpcResponse::err(id, err),
+                };
+            let clip = match state.db.get_clip_any(&params.id) {
+                Ok(Some(c)) => c,
+                Ok(None) => {
+                    return JsonRpcResponse::err(
+                        id,
+                        JsonRpcError::invalid_params(format!("Clip '{}' not found", params.id)),
+                    );
+                }
+                Err(err) => {
+                    return JsonRpcResponse::err(id, JsonRpcError::internal(err.to_string()));
+                }
+            };
+            let out_path = state
+                .data_dir
+                .join("cache")
+                .join("thumbs")
+                .join(format!("{}-v2.jpg", clip.id));
+            if let Some(parent) = out_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            match generate_thumbnail_jpeg(Path::new(&clip.file_path), &out_path, params.timestamp_ms, 480) {
+                Ok(saved) => {
+                    let saved_str = saved.to_string_lossy().to_string();
+                    if let Err(err) =
+                        state
+                            .db
+                            .update_clip_media_paths(&clip.id, Some(&saved_str), None)
+                    {
+                        return JsonRpcResponse::err(id, JsonRpcError::internal(err.to_string()));
+                    }
+                    to_ok_response(
+                        id,
+                        &serde_json::json!({ "clipId": clip.id, "thumbnailPath": saved_str }),
+                    )
+                }
+                Err(err) => JsonRpcResponse::err(
+                    id,
+                    JsonRpcError::internal(format!("Thumbnail generation failed: {err}")),
+                ),
+            }
+        }
+        "library.generateStoryboard" => {
+            let params: GenerateStoryboardParams =
+                match parse_required_params(req.params, "library.generateStoryboard") {
+                    Ok(p) => p,
+                    Err(err) => return JsonRpcResponse::err(id, err),
+                };
+            let clip = match state.db.get_clip_any(&params.id) {
+                Ok(Some(c)) => c,
+                Ok(None) => {
+                    return JsonRpcResponse::err(
+                        id,
+                        JsonRpcError::invalid_params(format!("Clip '{}' not found", params.id)),
+                    );
+                }
+                Err(err) => {
+                    return JsonRpcResponse::err(id, JsonRpcError::internal(err.to_string()));
+                }
+            };
+            let out_path = state
+                .data_dir
+                .join("cache")
+                .join("storyboards")
+                .join(format!("{}-v2.jpg", clip.id));
+            if let Some(parent) = out_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let columns = params.columns.unwrap_or(8);
+            let thumb_width = params.thumb_width.unwrap_or(160);
+            match generate_storyboard_jpeg(
+                Path::new(&clip.file_path),
+                &out_path,
+                columns,
+                thumb_width,
+            ) {
+                Ok(saved) => {
+                    let saved_str = saved.to_string_lossy().to_string();
+                    if let Err(err) =
+                        state
+                            .db
+                            .update_clip_media_paths(&clip.id, None, Some(&saved_str))
+                    {
+                        return JsonRpcResponse::err(id, JsonRpcError::internal(err.to_string()));
+                    }
+                    to_ok_response(
+                        id,
+                        &serde_json::json!({ "clipId": clip.id, "storyboardPath": saved_str }),
+                    )
+                }
+                Err(err) => JsonRpcResponse::err(
+                    id,
+                    JsonRpcError::internal(format!("Storyboard generation failed: {err}")),
+                ),
+            }
+        }
+        "library.importFolder" => {
+            let pruned = state.db.prune_missing_files().unwrap_or(0);
+            let settings = match state.db.load_or_init_settings() {
+                Ok(s) => s,
+                Err(err) => {
+                    return JsonRpcResponse::err(id, JsonRpcError::internal(err.to_string()));
+                }
+            };
+            let folder = if settings.clip_folder.trim().is_empty() {
+                state.data_dir.join("clips")
+            } else {
+                PathBuf::from(&settings.clip_folder)
+            };
+            if !folder.exists() {
+                return to_ok_response(
+                    id,
+                    &serde_json::json!({ "imported": 0, "pruned": pruned, "clips": [] }),
+                );
+            }
+            let entries = match std::fs::read_dir(&folder) {
+                Ok(e) => e,
+                Err(err) => {
+                    return JsonRpcResponse::err(
+                        id,
+                        JsonRpcError::internal(format!("Failed to read clip folder: {err}")),
+                    );
+                }
+            };
+            let mut imported_clips: Vec<ClipRecord> = Vec::new();
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let is_mp4 = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("mp4"));
+                if !is_mp4 {
+                    continue;
+                }
+                let path_str = path.to_string_lossy().to_string();
+                if state.db.has_clip_with_path(&path_str).unwrap_or(true) {
+                    continue;
+                }
+                let inspection = match inspect_mp4(&path) {
+                    Ok(i) if i.valid => i,
+                    _ => continue,
+                };
+                let clip_id = new_clip_id();
+                let title = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Imported Clip")
+                    .to_string();
+                let vtrack = inspection.video_tracks.first();
+                let width = vtrack.map(|v| v.width).unwrap_or(0);
+                let height = vtrack.map(|v| v.height).unwrap_or(0);
+                let fps = vtrack.map(|v| (v.avg_fps_x100 + 50) / 100).unwrap_or(0);
+                let codec = vtrack
+                    .map(|v| v.codec.clone())
+                    .unwrap_or_else(|| "h264".to_string());
+                let size_bytes = std::fs::metadata(&path)
+                    .map(|m| m.len() as i64)
+                    .unwrap_or(inspection.file_size as i64);
+                let audio_tracks_meta: Vec<Value> = inspection
+                    .audio_tracks
+                    .iter()
+                    .map(|t| {
+                        serde_json::json!({
+                            "trackId": t.track_id,
+                            "name": t.handler_name,
+                            "sampleRate": t.sample_rate,
+                            "channels": t.channels,
+                            "codec": t.codec,
+                            "sampleCount": t.sample_count,
+                        })
+                    })
+                    .collect();
+                let audio_tracks_json =
+                    serde_json::to_string(&audio_tracks_meta).unwrap_or_else(|_| "[]".to_string());
+                let record = ClipRecord {
+                    id: clip_id,
+                    title,
+                    file_path: path_str,
+                    game_id: None,
+                    session_id: None,
+                    duration_ms: inspection.duration_ms as i64,
+                    trigger_at_ms: 0,
+                    pre_roll_ms: inspection.duration_ms as i64,
+                    post_roll_ms: 0,
+                    created_at: Utc::now().to_rfc3339(),
+                    width,
+                    height,
+                    fps,
+                    codec,
+                    size_bytes,
+                    thumbnail_path: None,
+                    storyboard_path: None,
+                    audio_tracks_json,
+                    deleted_at: None,
+                };
+                if let Err(err) = state.db.insert_clip(&record) {
+                    warn!("Failed to import clip {}: {err}", record.file_path);
+                    continue;
+                }
+                imported_clips.push(record);
+            }
+            to_ok_response(
+                id,
+                &serde_json::json!({
+                    "imported": imported_clips.len(),
+                    "pruned": pruned,
+                    "clips": imported_clips,
+                }),
+            )
+        }
+        "settings.updateGameOverride" => {
+            let params: UpdateGameOverrideParams =
+                match parse_required_params(req.params, "settings.updateGameOverride") {
+                    Ok(p) => p,
+                    Err(err) => return JsonRpcResponse::err(id, err),
+                };
+            match state
+                .db
+                .update_game_override(&params.game_id, &params.overrides)
+            {
+                Ok(ov) => to_ok_response(id, &ov),
+                Err(err) => JsonRpcResponse::err(id, JsonRpcError::internal(err.to_string())),
+            }
+        }
+        "settings.getGameOverrides" => match state.db.list_game_overrides() {
+            Ok(map) => to_ok_response(id, &map),
+            Err(err) => JsonRpcResponse::err(id, JsonRpcError::internal(err.to_string())),
+        },
         other => JsonRpcResponse::err(id, JsonRpcError::method_not_found(other)),
     };
 
@@ -527,6 +1092,19 @@ where
 {
     match params {
         None | Some(Value::Null) => Ok(T::default()),
+        Some(v) => serde_json::from_value(v)
+            .map_err(|err| JsonRpcError::invalid_params(format!("Invalid params: {err}"))),
+    }
+}
+
+fn parse_required_params<T>(params: Option<Value>, method: &str) -> Result<T, JsonRpcError>
+where
+    T: for<'de> Deserialize<'de>,
+{
+    match params {
+        None | Some(Value::Null) => Err(JsonRpcError::invalid_params(format!(
+            "{method} requires params object"
+        ))),
         Some(v) => serde_json::from_value(v)
             .map_err(|err| JsonRpcError::invalid_params(format!("Invalid params: {err}"))),
     }

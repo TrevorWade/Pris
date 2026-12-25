@@ -1,10 +1,14 @@
+pub mod editor;
 pub mod exporter;
 pub mod inspector;
 pub mod mp4_writer;
+pub mod thumbnail;
 
+pub use editor::{extract_audio_track_m4a, trim_and_mix_mp4, TrackGainEdit, TrimEditOptions};
 pub use exporter::{export_from_buffer, AsyncClipExporter, ExportJob, RingBufferClipExporter};
 pub use inspector::{inspect_mp4, inspect_mp4_bytes, AudioTrackInfo, Mp4Inspection, VideoTrackInfo};
 pub use mp4_writer::{build_mp4_bytes, write_mp4, WriteSummary};
+pub use thumbnail::{generate_storyboard_jpeg, generate_thumbnail_jpeg};
 
 #[cfg(test)]
 mod tests {

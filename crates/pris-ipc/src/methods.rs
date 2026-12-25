@@ -108,6 +108,10 @@ fn default_clip_cooldown_ms() -> u32 {
     1_500
 }
 
+fn default_noise_gate_threshold_db() -> i32 {
+    -42
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct PrisSettings {
@@ -140,6 +144,10 @@ pub struct PrisSettings {
     pub mic_audio_gain_pct: u32,
     #[serde(default = "default_clip_cooldown_ms")]
     pub clip_cooldown_ms: u32,
+    #[serde(default)]
+    pub mic_noise_gate_enabled: bool,
+    #[serde(default = "default_noise_gate_threshold_db")]
+    pub mic_noise_gate_threshold_db: i32,
 }
 
 impl Default for PrisSettings {
@@ -166,6 +174,8 @@ impl Default for PrisSettings {
             game_audio_gain_pct: default_gain_pct(),
             mic_audio_gain_pct: default_gain_pct(),
             clip_cooldown_ms: default_clip_cooldown_ms(),
+            mic_noise_gate_enabled: false,
+            mic_noise_gate_threshold_db: default_noise_gate_threshold_db(),
         }
     }
 }
@@ -220,6 +230,91 @@ pub struct ShareRecord {
     pub revoked_at: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct GameOverrideConfig {
+    #[serde(default)]
+    pub pre_roll_sec: Option<u32>,
+    #[serde(default)]
+    pub post_roll_sec: Option<u32>,
+    #[serde(default)]
+    pub capture_mode: Option<CaptureModeKind>,
+    #[serde(default)]
+    pub auto_record: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct GameSummary {
+    pub id: String,
+    pub name: String,
+    pub clip_count: u32,
+    pub overrides: GameOverrideConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateClipParams {
+    pub id: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub game_id: Option<String>,
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioTrackEdit {
+    pub track_id: u8,
+    pub gain_pct: u32,
+    pub muted: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct TrimSegment {
+    pub start_ms: u64,
+    pub end_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct TrimClipParams {
+    pub id: String,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    #[serde(default)]
+    pub segments: Option<Vec<TrimSegment>>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub audio_edits: Option<Vec<AudioTrackEdit>>,
+    #[serde(default)]
+    pub apply_mic_noise_gate: Option<bool>,
+    #[serde(default)]
+    pub mic_noise_gate_threshold_db: Option<i32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct GenerateThumbnailParams {
+    pub id: String,
+    #[serde(default)]
+    pub timestamp_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct GenerateStoryboardParams {
+    pub id: String,
+    #[serde(default)]
+    pub columns: Option<u32>,
+    #[serde(default)]
+    pub thumb_width: Option<u32>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -247,5 +342,7 @@ mod tests {
         assert_eq!(parsed.game_audio_gain_pct, 100);
         assert_eq!(parsed.mic_audio_gain_pct, 100);
         assert_eq!(parsed.clip_cooldown_ms, 1_500);
+        assert!(!parsed.mic_noise_gate_enabled);
+        assert_eq!(parsed.mic_noise_gate_threshold_db, -42);
     }
 }

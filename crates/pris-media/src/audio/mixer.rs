@@ -252,6 +252,105 @@ fn apply_track_processing(samples: &[i16], cfg: &TrackConfig) -> Vec<i16> {
         .collect()
 }
 
+/// Stateful smooth noise gate for mono or interleaved multi-channel 16-bit PCM audio.
+///
+/// Uses a ~5 ms attack, ~120 ms hold, and ~80 ms smooth release envelope (linked across
+/// all channels of each frame) to suppress low-level background noise without harsh clicks.
+#[derive(Debug, Clone)]
+pub struct NoiseGate {
+    sample_rate: u32,
+    channels: u16,
+    threshold_linear: f32,
+    envelope: f32,
+    hold_samples: usize,
+    hold_remaining: usize,
+}
+
+impl NoiseGate {
+    pub fn new(sample_rate: u32, channels: u16, threshold_db: i32) -> Self {
+        let sr = sample_rate.max(1);
+        let ch = channels.max(1);
+        let hold_samples = ((sr as u64 * 120) / 1_000) as usize;
+        Self {
+            sample_rate: sr,
+            channels: ch,
+            threshold_linear: db_to_linear(threshold_db),
+            envelope: 0.0,
+            hold_samples,
+            hold_remaining: 0,
+        }
+    }
+
+    pub fn set_threshold_db(&mut self, threshold_db: i32) {
+        self.threshold_linear = db_to_linear(threshold_db);
+    }
+
+    pub fn process_i16(&mut self, samples: &[i16]) -> Vec<i16> {
+        if samples.is_empty() {
+            return Vec::new();
+        }
+        let ch = self.channels as usize;
+        if self.threshold_linear <= 0.0 {
+            self.envelope = 1.0;
+            self.hold_remaining = self.hold_samples;
+            return samples.to_vec();
+        }
+
+        // Smooth linear ramp rates per audio frame: ~5ms attack, ~80ms release.
+        let sr = self.sample_rate as f32;
+        let attack_step = 1.0 / (sr * 0.005).max(1.0);
+        let release_step = 1.0 / (sr * 0.080).max(1.0);
+
+        let mut out = Vec::with_capacity(samples.len());
+        for frame in samples.chunks(ch) {
+            let peak = frame
+                .iter()
+                .map(|&s| (s as f32 / 32768.0).abs())
+                .fold(0.0f32, f32::max);
+
+            let target = if peak >= self.threshold_linear {
+                self.hold_remaining = self.hold_samples;
+                1.0f32
+            } else if self.hold_remaining > 0 {
+                self.hold_remaining -= 1;
+                1.0f32
+            } else {
+                0.0f32
+            };
+
+            if target > self.envelope {
+                self.envelope = (self.envelope + attack_step).min(target);
+            } else if target < self.envelope {
+                self.envelope = (self.envelope - release_step).max(target);
+            }
+
+            let gain = self.envelope;
+            for &s in frame {
+                let scaled = (s as f32 * gain).round();
+                out.push(scaled.clamp(i16::MIN as f32, i16::MAX as f32) as i16);
+            }
+        }
+        out
+    }
+
+    pub fn apply_noise_gate_i16(
+        samples: &[i16],
+        sample_rate: u32,
+        channels: u16,
+        threshold_db: i32,
+    ) -> Vec<i16> {
+        let mut gate = Self::new(sample_rate, channels, threshold_db);
+        gate.process_i16(samples)
+    }
+}
+
+fn db_to_linear(db: i32) -> f32 {
+    if db <= -96 {
+        return 0.0;
+    }
+    10.0_f32.powf((db.min(0) as f32) / 20.0)
+}
+
 fn compute_rms(samples: &[i16]) -> f32 {
     if samples.is_empty() {
         return 0.0;
@@ -349,5 +448,71 @@ mod tests {
         assert_eq!(mixed.samples_i16.len(), 2);
         assert!((mixed.samples_i16[0] - 16_000).abs() <= 2);
         assert!(mixed.samples_i16[1].abs() <= 2);
+    }
+
+    #[test]
+    fn stateful_noise_gate_attenuates_noise_and_passes_tone() {
+        let sr = 48_000u32;
+        let ch = 2u16;
+        let mut samples = Vec::new();
+
+        // 150ms low-level background noise (~-46 dB, amplitude ~160)
+        for i in 0..(sr * 150 / 1000) {
+            let v = if i % 2 == 0 { 160i16 } else { -160i16 };
+            samples.push(v);
+            samples.push(-v);
+        }
+        // 200ms loud speech-level tone (~-12 dB, amplitude ~8000)
+        let tone_start = samples.len();
+        for i in 0..(sr * 200 / 1000) {
+            let phase = 2.0 * std::f32::consts::PI * 440.0 * (i as f32 / sr as f32);
+            let v = (phase.sin() * 8000.0) as i16;
+            samples.push(v);
+            samples.push(v);
+        }
+        let tone_end = samples.len();
+        // 300ms trailing low-level noise (~120ms hold + ~80ms release + ~100ms closed)
+        for i in 0..(sr * 300 / 1000) {
+            let v = if i % 2 == 0 { 160i16 } else { -160i16 };
+            samples.push(v);
+            samples.push(-v);
+        }
+
+        let gated = NoiseGate::apply_noise_gate_i16(&samples, sr, ch, -30);
+        assert_eq!(gated.len(), samples.len());
+
+        // Initial noise below -30 dB should be attenuated to zero.
+        assert!(
+            gated[..tone_start].iter().all(|&s| s == 0),
+            "initial noise should be silenced"
+        );
+
+        // Middle of loud tone (well past 5ms attack) should pass cleanly at unity.
+        let mid_start = tone_start + (sr as usize * ch as usize * 30 / 1000);
+        let mid_end = tone_end - (sr as usize * ch as usize * 10 / 1000);
+        assert_eq!(
+            &gated[mid_start..mid_end],
+            &samples[mid_start..mid_end],
+            "loud tone past attack must pass cleanly"
+        );
+
+        // Final 50ms of trailing noise (past 120ms hold + 80ms release) should be silenced.
+        let tail_start = gated.len() - (sr as usize * ch as usize * 50 / 1000);
+        assert!(
+            gated[tail_start..].iter().all(|&s| s == 0),
+            "trailing noise past hold+release should be silenced"
+        );
+    }
+
+    #[test]
+    fn stateful_noise_gate_set_threshold_disables_at_floor() {
+        let mut gate = NoiseGate::new(48_000, 1, -20);
+        let quiet = vec![50i16; 256];
+        let closed = gate.process_i16(&quiet);
+        assert!(closed.iter().all(|&s| s == 0));
+
+        gate.set_threshold_db(-96);
+        let open = gate.process_i16(&quiet);
+        assert_eq!(open, quiet);
     }
 }

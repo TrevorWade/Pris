@@ -2,10 +2,16 @@ import type { ClipRecord } from "./generated/ClipRecord";
 import type { DaemonRuntimeInfo } from "./generated/DaemonRuntimeInfo";
 import type { DaemonStatusResponse } from "./generated/DaemonStatusResponse";
 import type { DaemonVersionResponse } from "./generated/DaemonVersionResponse";
+import type { GameOverrideConfig } from "./generated/GameOverrideConfig";
+import type { GameSummary } from "./generated/GameSummary";
+import type { GenerateStoryboardParams } from "./generated/GenerateStoryboardParams";
+import type { GenerateThumbnailParams } from "./generated/GenerateThumbnailParams";
 import type { PrisEvent } from "./generated/PrisEvent";
 import type { PrisSettings } from "./generated/PrisSettings";
 import type { RecorderStateKind } from "./generated/RecorderStateKind";
 import type { SaveClipParams } from "./generated/SaveClipParams";
+import type { TrimClipParams } from "./generated/TrimClipParams";
+import type { UpdateClipParams } from "./generated/UpdateClipParams";
 
 export interface StartRecorderParams {
   synthetic?: boolean | null;
@@ -65,6 +71,45 @@ export interface SetTargetParams {
   clear?: boolean;
 }
 
+export interface ListClipsParams {
+  limit?: number;
+  offset?: number;
+  gameId?: string | null;
+  search?: string | null;
+  includeDeleted?: boolean;
+  sort?: string | null;
+}
+
+export interface UpdateClipResponse {
+  clip: ClipRecord;
+  tags: string[];
+}
+
+export interface DeleteClipResponse {
+  deleted: boolean;
+  permanent: boolean;
+}
+
+export interface RestoreClipResponse {
+  restored: boolean;
+}
+
+export interface GenerateThumbnailResponse {
+  clipId: string;
+  thumbnailPath: string;
+}
+
+export interface GenerateStoryboardResponse {
+  clipId: string;
+  storyboardPath: string;
+}
+
+export interface ImportFolderResponse {
+  imported: number;
+  pruned?: number;
+  clips: ClipRecord[];
+}
+
 export type PrisEventHandler = (event: PrisEvent, method: string) => void;
 
 interface JsonRpcMessage<T> {
@@ -74,6 +119,53 @@ interface JsonRpcMessage<T> {
   params?: unknown;
   result?: T;
   error?: { code: number; message: string };
+}
+
+function appendMediaToken(url: string, token: string): string {
+  return `${url}?token=${encodeURIComponent(token)}`;
+}
+
+export function buildClipVideoUrl(
+  runtime: DaemonRuntimeInfo | null,
+  clipId: string,
+): string | null {
+  if (!runtime?.mediaBaseUrl) return null;
+  const base = runtime.mediaBaseUrl.replace(/\/+$/, "");
+  return appendMediaToken(`${base}/media/clip/${encodeURIComponent(clipId)}`, runtime.token);
+}
+
+export function buildClipTrackUrl(
+  runtime: DaemonRuntimeInfo | null,
+  clipId: string,
+  trackId: number,
+): string | null {
+  if (!runtime?.mediaBaseUrl) return null;
+  const base = runtime.mediaBaseUrl.replace(/\/+$/, "");
+  return appendMediaToken(
+    `${base}/media/clip/${encodeURIComponent(clipId)}/track/${encodeURIComponent(String(trackId))}`,
+    runtime.token,
+  );
+}
+
+export function buildClipThumbUrl(
+  runtime: DaemonRuntimeInfo | null,
+  clipId: string,
+): string | null {
+  if (!runtime?.mediaBaseUrl) return null;
+  const base = runtime.mediaBaseUrl.replace(/\/+$/, "");
+  return appendMediaToken(`${base}/media/thumb/${encodeURIComponent(clipId)}`, runtime.token);
+}
+
+export function buildClipStoryboardUrl(
+  runtime: DaemonRuntimeInfo | null,
+  clipId: string,
+): string | null {
+  if (!runtime?.mediaBaseUrl) return null;
+  const base = runtime.mediaBaseUrl.replace(/\/+$/, "");
+  return appendMediaToken(
+    `${base}/media/storyboard/${encodeURIComponent(clipId)}`,
+    runtime.token,
+  );
 }
 
 export class PrisIpcClient {
@@ -238,7 +330,10 @@ export class PrisIpcClient {
       return Promise.reject(new Error("Daemon WebSocket is not connected"));
     }
     const id = this.nextId++;
-    const payload = JSON.stringify({ jsonrpc: "2.0", id, method, params });
+    const payload = JSON.stringify(
+      { jsonrpc: "2.0", id, method, params },
+      (_key, value: unknown) => (typeof value === "bigint" ? Number(value) : value),
+    );
     return new Promise<T>((resolve, reject) => {
       this.pending.set(id, {
         resolve: resolve as (v: unknown) => void,
@@ -264,6 +359,20 @@ export class PrisIpcClient {
     return this.call<PrisSettings>("settings.update", settings);
   }
 
+  getGameOverrides(): Promise<Record<string, GameOverrideConfig>> {
+    return this.call<Record<string, GameOverrideConfig>>("settings.getGameOverrides");
+  }
+
+  updateGameOverride(
+    gameId: string,
+    overrides: GameOverrideConfig,
+  ): Promise<GameOverrideConfig> {
+    return this.call<GameOverrideConfig>("settings.updateGameOverride", {
+      gameId,
+      overrides,
+    });
+  }
+
   startRecorder(params?: StartRecorderParams): Promise<RecorderStatsResponse> {
     return this.call<RecorderStatsResponse>("recorder.start", params);
   }
@@ -280,8 +389,57 @@ export class PrisIpcClient {
     return this.call<RecorderStatsResponse>("recorder.getStats");
   }
 
-  listClips(limit = 50, offset = 0): Promise<ClipRecord[]> {
-    return this.call<ClipRecord[]>("library.listClips", { limit, offset });
+  listClips(params: ListClipsParams = {}): Promise<ClipRecord[]> {
+    return this.call<ClipRecord[]>("library.listClips", {
+      limit: params.limit ?? 100,
+      offset: params.offset ?? 0,
+      gameId: params.gameId ?? null,
+      search: params.search ?? null,
+      includeDeleted: params.includeDeleted ?? false,
+      sort: params.sort ?? "newest",
+    });
+  }
+
+  listGames(): Promise<GameSummary[]> {
+    return this.call<GameSummary[]>("library.listGames");
+  }
+
+  getClip(id: string): Promise<ClipRecord | null> {
+    return this.call<ClipRecord | null>("library.getClip", { id });
+  }
+
+  getClipTags(id: string): Promise<string[]> {
+    return this.call<string[]>("library.getClipTags", { id });
+  }
+
+  updateClip(params: UpdateClipParams): Promise<UpdateClipResponse> {
+    return this.call<UpdateClipResponse>("library.updateClip", params);
+  }
+
+  deleteClip(id: string, permanent = false): Promise<DeleteClipResponse> {
+    return this.call<DeleteClipResponse>("library.deleteClip", { id, permanent });
+  }
+
+  restoreClip(id: string): Promise<RestoreClipResponse> {
+    return this.call<RestoreClipResponse>("library.restoreClip", { id });
+  }
+
+  trimClip(params: TrimClipParams): Promise<ClipRecord> {
+    return this.call<ClipRecord>("library.trimClip", params);
+  }
+
+  generateThumbnail(params: GenerateThumbnailParams): Promise<GenerateThumbnailResponse> {
+    return this.call<GenerateThumbnailResponse>("library.generateThumbnail", params);
+  }
+
+  generateStoryboard(
+    params: GenerateStoryboardParams,
+  ): Promise<GenerateStoryboardResponse> {
+    return this.call<GenerateStoryboardResponse>("library.generateStoryboard", params);
+  }
+
+  importFolder(): Promise<ImportFolderResponse> {
+    return this.call<ImportFolderResponse>("library.importFolder");
   }
 
   listAudioDevices(): Promise<AudioDeviceDto[]> {

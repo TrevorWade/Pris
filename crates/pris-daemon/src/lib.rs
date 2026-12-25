@@ -2,6 +2,7 @@ pub mod config;
 pub mod db;
 pub mod hotkey;
 pub mod logging;
+pub mod media_http;
 pub mod os_guards;
 pub mod recorder;
 pub mod server;
@@ -11,6 +12,7 @@ pub mod state_machine;
 use crate::config::DaemonConfig;
 use crate::db::Database;
 use crate::hotkey::HotkeyManager;
+use crate::media_http::run_media_http_server;
 use crate::os_guards::{OsLifecycleEvent, OsLifecycleMonitor, Win32DiskSpaceProvider};
 use crate::recorder::{MediaRecorderController, RecorderController};
 use crate::server::{run_ws_server, AppState, DEFAULT_EVENT_CHANNEL_CAPACITY};
@@ -151,6 +153,12 @@ async fn start_daemon_inner(
         .with_context(|| format!("failed to bind {bind_addr}"))?;
     let addr = listener.local_addr()?;
 
+    let media_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .context("failed to bind localhost media HTTP server")?;
+    let media_port = media_listener.local_addr()?.port();
+    let media_base_url = format!("http://127.0.0.1:{media_port}");
+
     let token = generate_session_token();
     let version = env!("CARGO_PKG_VERSION").to_string();
     let runtime_info = DaemonRuntimeInfo {
@@ -160,6 +168,8 @@ async fn start_daemon_inner(
         token: token.clone(),
         version: version.clone(),
         started_at: Utc::now().to_rfc3339(),
+        media_port: Some(media_port),
+        media_base_url: Some(media_base_url.clone()),
     };
 
     write_runtime_info(&config.data_dir, &runtime_info)
@@ -182,6 +192,15 @@ async fn start_daemon_inner(
     if let Err(err) = db.sync_games(&catalog) {
         warn!("Failed to sync games catalog to SQLite: {err}");
     }
+    match db.prune_missing_files() {
+        Ok(pruned) if pruned > 0 => {
+            info!(pruned, "Pruned clip records whose files no longer exist on disk");
+        }
+        Ok(_) => {}
+        Err(err) => {
+            warn!("Failed to prune missing clip records on startup: {err}");
+        }
+    }
     let matcher = GameMatcher::new(catalog, blocklist);
     let state_machine = Arc::new(Mutex::new(RecordingStateMachine::new(
         matcher,
@@ -194,17 +213,33 @@ async fn start_daemon_inner(
     )));
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let media_token = token.clone();
     let state = Arc::new(AppState {
         token,
         version,
         started_at: Instant::now(),
         db: Arc::clone(&db),
+        data_dir: config.data_dir.clone(),
         recorder: Arc::clone(&recorder),
         events_tx: events_tx.clone(),
         shutdown_tx: shutdown_tx.clone(),
         hotkey_mgr: Arc::clone(&hotkey_mgr),
         hotkey_enabled,
         state_machine: Arc::clone(&state_machine),
+    });
+
+    let media_db = Arc::clone(&db);
+    let media_data_dir = config.data_dir.clone();
+    let media_shutdown_rx = shutdown_rx.clone();
+    let media_task = tokio::spawn(async move {
+        run_media_http_server(
+            media_listener,
+            media_token,
+            media_db,
+            media_data_dir,
+            media_shutdown_rx,
+        )
+        .await;
     });
 
     // Spawn auto-detection state machine loop + OS lifecycle monitor only in non-synthetic mode.
@@ -260,6 +295,7 @@ async fn start_daemon_inner(
     let hk_for_shutdown = Arc::clone(&hotkey_mgr);
     let join_handle = tokio::spawn(async move {
         run_ws_server(listener, state, shutdown_rx).await;
+        let _ = media_task.await;
         if let Some(task) = sm_task {
             let _ = task.await;
         }
@@ -290,7 +326,7 @@ async fn start_daemon_inner(
         }
     });
 
-    info!(addr = %addr, data_dir = %config.data_dir.display(), "pris-daemon started");
+    info!(addr = %addr, media_url = %media_base_url, data_dir = %config.data_dir.display(), "pris-daemon started");
 
     Ok(DaemonHandle {
         addr,

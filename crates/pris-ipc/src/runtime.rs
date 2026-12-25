@@ -15,6 +15,10 @@ pub struct DaemonRuntimeInfo {
     pub token: String,
     pub version: String,
     pub started_at: String,
+    #[serde(default)]
+    pub media_port: Option<u16>,
+    #[serde(default)]
+    pub media_base_url: Option<String>,
 }
 
 #[derive(Debug, Error)]
@@ -110,6 +114,8 @@ mod tests {
             token: "secret-token".to_string(),
             version: "0.1.0".to_string(),
             started_at: "2026-12-21T20:00:00Z".to_string(),
+            media_port: Some(49201),
+            media_base_url: Some("http://127.0.0.1:49201".to_string()),
         };
 
         let path = write_runtime_info(dir.path(), &info).unwrap();

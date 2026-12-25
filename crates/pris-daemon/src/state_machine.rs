@@ -316,6 +316,17 @@ impl RecordingStateMachine {
             return;
         }
 
+        // Honor per-game auto_record override before disk/preflight or stopping active recording.
+        let game_override = self
+            .db
+            .get_game_override(&matched.game_id)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        if game_override.auto_record == Some(false) {
+            return;
+        }
+
         // Run disk and preflight checks BEFORE stopping any currently active recording.
         if !self.check_disk_space(&clip_folder) {
             return;
@@ -371,11 +382,12 @@ impl RecordingStateMachine {
         let prior_prefer_dxgi = self.prefers_dxgi(&matched.game_id);
         let use_dxgi =
             report.recommended_mode == CaptureModeHint::DxgiDuplication || prior_prefer_dxgi;
-        let capture_mode_override = if use_dxgi {
+        let recommended_mode = if use_dxgi {
             Some(CaptureModeKind::DxgiDuplication)
         } else {
             None
         };
+        let capture_mode_override = game_override.capture_mode.or(recommended_mode);
 
         let _ = self.events_tx.send(PrisEvent::TargetDetected {
             game_id: matched.game_id.clone(),
@@ -388,8 +400,8 @@ impl RecordingStateMachine {
         let start_params = StartRecorderParams {
             synthetic: None,
             clip_folder: None,
-            pre_roll_sec: None,
-            post_roll_sec: None,
+            pre_roll_sec: game_override.pre_roll_sec,
+            post_roll_sec: game_override.post_roll_sec,
             target_hwnd: Some(matched.window.hwnd),
             target_pid: Some(matched.window.pid),
             game_id: Some(matched.game_id.clone()),

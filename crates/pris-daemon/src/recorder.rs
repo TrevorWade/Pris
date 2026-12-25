@@ -29,7 +29,7 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -459,6 +459,7 @@ impl SharedPipeline {
 struct ExportContext {
     db: Arc<Database>,
     events_tx: broadcast::Sender<PrisEvent>,
+    data_dir: PathBuf,
     synthetic: bool,
     fps: u32,
     width: u32,
@@ -523,6 +524,8 @@ pub struct MediaRecorderController {
     default_data_dir: PathBuf,
     game_gain_pct: Arc<AtomicU32>,
     mic_gain_pct: Arc<AtomicU32>,
+    mic_noise_gate_enabled: Arc<AtomicBool>,
+    mic_noise_gate_threshold_db: Arc<AtomicI32>,
     clip_cooldown_ms: Arc<AtomicU32>,
     last_clip_trigger: Mutex<Option<Instant>>,
     disk_provider: Mutex<Arc<dyn DiskSpaceProvider>>,
@@ -545,6 +548,14 @@ impl MediaRecorderController {
             .as_ref()
             .map(|s| s.mic_audio_gain_pct.clamp(0, MAX_MIC_GAIN_PCT))
             .unwrap_or(100);
+        let noise_gate_enabled = initial_settings
+            .as_ref()
+            .map(|s| s.mic_noise_gate_enabled)
+            .unwrap_or(false);
+        let noise_gate_threshold_db = initial_settings
+            .as_ref()
+            .map(|s| s.mic_noise_gate_threshold_db)
+            .unwrap_or(-42);
         let cooldown = initial_settings
             .as_ref()
             .map(|s| s.clip_cooldown_ms)
@@ -556,6 +567,8 @@ impl MediaRecorderController {
             default_data_dir,
             game_gain_pct: Arc::new(AtomicU32::new(game_gain)),
             mic_gain_pct: Arc::new(AtomicU32::new(mic_gain)),
+            mic_noise_gate_enabled: Arc::new(AtomicBool::new(noise_gate_enabled)),
+            mic_noise_gate_threshold_db: Arc::new(AtomicI32::new(noise_gate_threshold_db)),
             clip_cooldown_ms: Arc::new(AtomicU32::new(cooldown)),
             last_clip_trigger: Mutex::new(None),
             disk_provider: Mutex::new(Arc::new(Win32DiskSpaceProvider)),
@@ -569,6 +582,14 @@ impl MediaRecorderController {
 
     pub fn mic_gain_pct(&self) -> u32 {
         self.mic_gain_pct.load(Ordering::Relaxed)
+    }
+
+    pub fn mic_noise_gate_enabled(&self) -> bool {
+        self.mic_noise_gate_enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn mic_noise_gate_threshold_db(&self) -> i32 {
+        self.mic_noise_gate_threshold_db.load(Ordering::Relaxed)
     }
 
     pub fn clip_cooldown_ms(&self) -> u32 {
@@ -612,6 +633,7 @@ impl MediaRecorderController {
         ExportContext {
             db: Arc::clone(&self.db),
             events_tx: self.events_tx.clone(),
+            data_dir: self.default_data_dir.clone(),
             synthetic: session.synthetic,
             fps: session.fps,
             width: session.width,
@@ -652,6 +674,10 @@ impl RecorderController for MediaRecorderController {
             settings.mic_audio_gain_pct.clamp(0, MAX_MIC_GAIN_PCT),
             Ordering::Relaxed,
         );
+        self.mic_noise_gate_enabled
+            .store(settings.mic_noise_gate_enabled, Ordering::Relaxed);
+        self.mic_noise_gate_threshold_db
+            .store(settings.mic_noise_gate_threshold_db, Ordering::Relaxed);
         self.clip_cooldown_ms
             .store(settings.clip_cooldown_ms, Ordering::Relaxed);
 
@@ -732,6 +758,10 @@ impl RecorderController for MediaRecorderController {
             settings.mic_audio_gain_pct.clamp(0, MAX_MIC_GAIN_PCT),
             Ordering::Relaxed,
         );
+        self.mic_noise_gate_enabled
+            .store(settings.mic_noise_gate_enabled, Ordering::Relaxed);
+        self.mic_noise_gate_threshold_db
+            .store(settings.mic_noise_gate_threshold_db, Ordering::Relaxed);
         self.clip_cooldown_ms
             .store(settings.clip_cooldown_ms, Ordering::Relaxed);
 
@@ -868,6 +898,7 @@ impl RecorderController for MediaRecorderController {
             let ctx = ExportContext {
                 db: Arc::clone(&self.db),
                 events_tx: self.events_tx.clone(),
+                data_dir: self.default_data_dir.clone(),
                 synthetic: true,
                 fps: SYNTH_FPS,
                 width: SYNTH_WIDTH,
@@ -1411,6 +1442,7 @@ impl MediaRecorderController {
         let ctx = ExportContext {
             db: Arc::clone(&self.db),
             events_tx: self.events_tx.clone(),
+            data_dir: self.default_data_dir.clone(),
             synthetic: false,
             fps,
             width: 1280,
@@ -1915,6 +1947,8 @@ impl MediaRecorderController {
         let audio_session_start = init_info.session_start;
         let audio_game_gain = Arc::clone(&self.game_gain_pct);
         let audio_mic_gain = Arc::clone(&self.mic_gain_pct);
+        let audio_noise_gate_enabled = Arc::clone(&self.mic_noise_gate_enabled);
+        let audio_noise_gate_threshold_db = Arc::clone(&self.mic_noise_gate_threshold_db);
         let (audio_init_tx, audio_init_rx) = std::sync::mpsc::sync_channel::<AudioInitInfo>(1);
 
         let audio_thread = match thread::Builder::new()
@@ -2082,11 +2116,19 @@ impl MediaRecorderController {
                 let mut mix_loopback_q: VecDeque<i16> = VecDeque::new();
                 let mut mix_mic_q: VecDeque<i16> = VecDeque::new();
                 let mut mix_samples_emitted: u64 = 0;
+                let mut mic_noise_gate = pris_media::audio::mixer::NoiseGate::new(
+                    AUDIO_SAMPLE_RATE,
+                    AUDIO_CHANNELS,
+                    audio_noise_gate_threshold_db.load(Ordering::Relaxed),
+                );
 
                 while audio_run_flag.load(Ordering::Relaxed) {
                     let mut audio_packets = Vec::new();
                     let cur_game_gain = audio_game_gain.load(Ordering::Relaxed);
                     let cur_mic_gain = audio_mic_gain.load(Ordering::Relaxed);
+                    let cur_noise_gate_enabled = audio_noise_gate_enabled.load(Ordering::Relaxed);
+                    let cur_noise_gate_threshold_db =
+                        audio_noise_gate_threshold_db.load(Ordering::Relaxed);
                     if has_loopback {
                         if let Some(ref loopback) = loopback_opt {
                             for frame in loopback.drain_frames() {
@@ -2108,7 +2150,15 @@ impl MediaRecorderController {
                     }
                     if has_mic {
                         for frame in mic.drain_frames() {
-                            let gained = apply_gain_i16(&frame.samples_i16, cur_mic_gain);
+                            let gated_owned;
+                            let mic_samples: &[i16] = if cur_noise_gate_enabled {
+                                mic_noise_gate.set_threshold_db(cur_noise_gate_threshold_db);
+                                gated_owned = mic_noise_gate.process_i16(&frame.samples_i16);
+                                &gated_owned
+                            } else {
+                                &frame.samples_i16
+                            };
+                            let gained = apply_gain_i16(mic_samples, cur_mic_gain);
                             for &s in &gained {
                                 mic_peak = mic_peak.max((s as i32).abs());
                             }
@@ -2395,7 +2445,7 @@ impl Drop for MediaRecorderController {
     }
 }
 
-fn new_clip_id() -> String {
+pub(crate) fn new_clip_id() -> String {
     let ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
@@ -2492,6 +2542,51 @@ fn run_export_and_persist(
         audio_tracks = summary.audio_tracks,
         "Clip saved"
     );
+
+    // Best-effort detached thumbnail generation so new clips display thumbnails immediately.
+    let thumb_db = Arc::clone(&ctx.db);
+    let thumb_clip_id = record.id.clone();
+    let thumb_mp4 = PathBuf::from(&record.file_path);
+    let thumb_out = ctx
+        .data_dir
+        .join("cache")
+        .join("thumbs")
+        .join(format!("{}-v2.jpg", record.id));
+    if let Err(err) = thread::Builder::new()
+        .name("pris-thumb-gen".to_string())
+        .spawn(move || {
+            if let Some(parent) = thumb_out.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            match pris_media::mux::thumbnail::generate_thumbnail_jpeg(
+                &thumb_mp4,
+                &thumb_out,
+                None,
+                480,
+            ) {
+                Ok(saved_path) => {
+                    let saved_str = saved_path.to_string_lossy().to_string();
+                    if let Err(db_err) =
+                        thumb_db.update_clip_media_paths(&thumb_clip_id, Some(&saved_str), None)
+                    {
+                        debug!(
+                            clip_id = %thumb_clip_id,
+                            "Failed to store generated thumbnail path: {db_err}"
+                        );
+                    }
+                }
+                Err(err) => {
+                    debug!(
+                        clip_id = %thumb_clip_id,
+                        "Best-effort thumbnail generation skipped/failed: {err}"
+                    );
+                }
+            }
+        })
+    {
+        debug!("Failed to spawn thumbnail generation thread: {err}");
+    }
+
     Ok(record)
 }
 
@@ -2505,6 +2600,7 @@ fn spawn_export_task(
     let ctx_clone = ExportContext {
         db: Arc::clone(&ctx.db),
         events_tx: ctx.events_tx.clone(),
+        data_dir: ctx.data_dir.clone(),
         synthetic: ctx.synthetic,
         fps: ctx.fps,
         width: ctx.width,

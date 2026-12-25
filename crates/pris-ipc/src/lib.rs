@@ -5,9 +5,11 @@ pub mod runtime;
 
 pub use events::PrisEvent;
 pub use methods::{
-    BookmarkRecord, BufferBackendKind, CaptureModeKind, ClipRecord, ClipWindowConfig,
-    DaemonHealthResponse, DaemonStatusResponse, DaemonVersionResponse, PrisSettings,
-    RecorderStateKind, SaveClipParams, ShareProviderKind, ShareRecord,
+    AudioTrackEdit, BookmarkRecord, BufferBackendKind, CaptureModeKind, ClipRecord,
+    ClipWindowConfig, DaemonHealthResponse, DaemonStatusResponse, DaemonVersionResponse,
+    GameOverrideConfig, GameSummary, GenerateStoryboardParams, GenerateThumbnailParams,
+    PrisSettings, RecorderStateKind, SaveClipParams, ShareProviderKind, ShareRecord,
+    TrimClipParams, TrimSegment, UpdateClipParams,
 };
 pub use protocol::{
     JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, JSONRPC_VERSION,
