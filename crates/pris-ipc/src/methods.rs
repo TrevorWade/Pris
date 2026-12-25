@@ -92,6 +92,22 @@ pub struct SaveClipParams {
     pub label: Option<String>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_clip_hotkey() -> String {
+    "F8".to_string()
+}
+
+fn default_gain_pct() -> u32 {
+    100
+}
+
+fn default_clip_cooldown_ms() -> u32 {
+    1_500
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct PrisSettings {
@@ -102,6 +118,28 @@ pub struct PrisSettings {
     pub share_provider: ShareProviderKind,
     pub video_fps: u32,
     pub video_bitrate_kbps: u32,
+    #[serde(default = "default_true")]
+    pub auto_record_games: bool,
+    #[serde(default)]
+    pub launch_on_startup: bool,
+    #[serde(default = "default_true")]
+    pub minimize_to_tray: bool,
+    #[serde(default = "default_clip_hotkey")]
+    pub clip_hotkey: String,
+    #[serde(default)]
+    pub desktop_fallback: bool,
+    #[serde(default)]
+    pub audio_output_device_id: Option<String>,
+    #[serde(default)]
+    pub audio_input_device_id: Option<String>,
+    #[serde(default = "default_true")]
+    pub capture_game_audio_only: bool,
+    #[serde(default = "default_gain_pct")]
+    pub game_audio_gain_pct: u32,
+    #[serde(default = "default_gain_pct")]
+    pub mic_audio_gain_pct: u32,
+    #[serde(default = "default_clip_cooldown_ms")]
+    pub clip_cooldown_ms: u32,
 }
 
 impl Default for PrisSettings {
@@ -117,6 +155,17 @@ impl Default for PrisSettings {
             share_provider: ShareProviderKind::S3Static,
             video_fps: 60,
             video_bitrate_kbps: 20_000,
+            auto_record_games: true,
+            launch_on_startup: false,
+            minimize_to_tray: true,
+            clip_hotkey: default_clip_hotkey(),
+            desktop_fallback: false,
+            audio_output_device_id: None,
+            audio_input_device_id: None,
+            capture_game_audio_only: true,
+            game_audio_gain_pct: default_gain_pct(),
+            mic_audio_gain_pct: default_gain_pct(),
+            clip_cooldown_ms: default_clip_cooldown_ms(),
         }
     }
 }
@@ -169,4 +218,34 @@ pub struct ShareRecord {
     pub created_at: String,
     pub expires_at: Option<String>,
     pub revoked_at: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn phase1_settings_json_deserializes_with_phase2_defaults() {
+        let raw = r#"{
+            "captureMode": "wgc",
+            "bufferBackend": "memory",
+            "clipWindow": { "preRollSec": 30, "postRollSec": 0 },
+            "clipFolder": "C:\\Videos\\Pris",
+            "shareProvider": "s3Static",
+            "videoFps": 60,
+            "videoBitrateKbps": 20000
+        }"#;
+        let parsed: PrisSettings = serde_json::from_str(raw).unwrap();
+        assert!(parsed.auto_record_games);
+        assert!(!parsed.launch_on_startup);
+        assert!(parsed.minimize_to_tray);
+        assert_eq!(parsed.clip_hotkey, "F8");
+        assert!(!parsed.desktop_fallback);
+        assert_eq!(parsed.audio_output_device_id, None);
+        assert_eq!(parsed.audio_input_device_id, None);
+        assert!(parsed.capture_game_audio_only);
+        assert_eq!(parsed.game_audio_gain_pct, 100);
+        assert_eq!(parsed.mic_audio_gain_pct, 100);
+        assert_eq!(parsed.clip_cooldown_ms, 1_500);
+    }
 }

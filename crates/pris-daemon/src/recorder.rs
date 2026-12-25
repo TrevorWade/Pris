@@ -1,11 +1,15 @@
 use crate::db::Database;
+use crate::os_guards::{
+    DiskSpaceProvider, Win32DiskSpaceProvider, LOW_DISK_BLOCK_BYTES, LOW_DISK_WARN_BYTES,
+};
 use chrono::Utc;
 use pris_ipc::{
-    BufferBackendKind, ClipRecord, PrisEvent, RecorderStateKind, SaveClipParams,
+    BufferBackendKind, CaptureModeKind, ClipRecord, PrisEvent, PrisSettings, RecorderStateKind,
+    SaveClipParams,
 };
 use pris_media::audio::{
     list_active_audio_sessions, list_audio_devices, AudioFormat, AudioTrackKind,
-    SyntheticAudioSource, WasapiDeviceSource,
+    SyntheticAudioSource, WasapiDeviceSource, WasapiProcessLoopbackSource,
 };
 use pris_media::buffer::{
     ClipSlice, ClipWindowManager, MemoryRingBuffer, MmapRingBuffer, PacketRingBuffer, PinHandle,
@@ -25,7 +29,7 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -41,6 +45,23 @@ const AUDIO_SAMPLE_RATE: u32 = 48_000;
 const AUDIO_CHANNELS: u16 = 2;
 const AAC_FRAME_SAMPLES: u64 = 1_024;
 const MIN_BUFFER_CAPACITY_MS: u64 = 15_000;
+const MAX_GAME_GAIN_PCT: u32 = 800;
+const MAX_MIC_GAIN_PCT: u32 = 400;
+
+/// Scales interleaved 16-bit PCM samples by `gain_pct` percent (100 = unity).
+pub fn apply_gain_i16(samples: &[i16], gain_pct: u32) -> Vec<i16> {
+    if gain_pct == 100 {
+        return samples.to_vec();
+    }
+    if gain_pct == 0 {
+        return vec![0; samples.len()];
+    }
+    let factor = gain_pct as f32 / 100.0;
+    samples
+        .iter()
+        .map(|&s| (s as f32 * factor).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16)
+        .collect()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -63,10 +84,24 @@ pub struct AudioProcessSessionDto {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct StartRecorderParams {
+    #[serde(default)]
     pub synthetic: Option<bool>,
+    #[serde(default)]
     pub clip_folder: Option<String>,
+    #[serde(default)]
     pub pre_roll_sec: Option<u32>,
+    #[serde(default)]
     pub post_roll_sec: Option<u32>,
+    #[serde(default)]
+    pub target_hwnd: Option<isize>,
+    #[serde(default)]
+    pub target_pid: Option<u32>,
+    #[serde(default)]
+    pub game_id: Option<String>,
+    #[serde(default)]
+    pub game_name: Option<String>,
+    #[serde(default)]
+    pub capture_mode_override: Option<CaptureModeKind>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -139,6 +174,20 @@ pub trait RecorderController: Send + Sync {
     fn stats(&self) -> RecorderStatsResponse;
     fn list_audio_devices(&self) -> Result<Vec<AudioDeviceDto>, RecorderError>;
     fn list_process_sessions(&self) -> Result<Vec<AudioProcessSessionDto>, RecorderError>;
+
+    fn set_track_gain(&self, _track: &str, _gain_pct: u32) -> Result<(), RecorderError> {
+        Ok(())
+    }
+
+    fn apply_settings(&self, _settings: &PrisSettings) -> Result<bool, RecorderError> {
+        Ok(false)
+    }
+
+    fn is_recording(&self) -> bool {
+        self.stats().state == RecorderStateKind::Recording
+    }
+
+    fn set_disk_provider(&self, _provider: Arc<dyn DiskSpaceProvider>) {}
 }
 
 /// Fallback no-op controller useful for isolated unit tests.
@@ -414,6 +463,33 @@ struct ExportContext {
     fps: u32,
     width: u32,
     height: u32,
+    game_id: Option<String>,
+    game_name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RestartConfig {
+    capture_mode: CaptureModeKind,
+    buffer_backend: BufferBackendKind,
+    video_fps: u32,
+    video_bitrate_kbps: u32,
+    audio_output_device_id: Option<String>,
+    audio_input_device_id: Option<String>,
+    capture_game_audio_only: bool,
+}
+
+impl From<&PrisSettings> for RestartConfig {
+    fn from(s: &PrisSettings) -> Self {
+        Self {
+            capture_mode: s.capture_mode,
+            buffer_backend: s.buffer_backend,
+            video_fps: s.video_fps,
+            video_bitrate_kbps: s.video_bitrate_kbps,
+            audio_output_device_id: s.audio_output_device_id.clone(),
+            audio_input_device_id: s.audio_input_device_id.clone(),
+            capture_game_audio_only: s.capture_game_audio_only,
+        }
+    }
 }
 
 struct PendingExportTask {
@@ -428,6 +504,10 @@ struct ActiveSession {
     fps: u32,
     width: u32,
     height: u32,
+    game_id: Option<String>,
+    game_name: Option<String>,
+    start_params: StartRecorderParams,
+    restart_config: RestartConfig,
     running: Arc<AtomicBool>,
     pending_count: Arc<AtomicUsize>,
     pipeline: Arc<Mutex<SharedPipeline>>,
@@ -441,6 +521,11 @@ pub struct MediaRecorderController {
     events_tx: broadcast::Sender<PrisEvent>,
     default_synthetic: bool,
     default_data_dir: PathBuf,
+    game_gain_pct: Arc<AtomicU32>,
+    mic_gain_pct: Arc<AtomicU32>,
+    clip_cooldown_ms: Arc<AtomicU32>,
+    last_clip_trigger: Mutex<Option<Instant>>,
+    disk_provider: Mutex<Arc<dyn DiskSpaceProvider>>,
     session: Mutex<Option<ActiveSession>>,
 }
 
@@ -451,13 +536,50 @@ impl MediaRecorderController {
         default_synthetic: bool,
         default_data_dir: PathBuf,
     ) -> Self {
+        let initial_settings = db.load_or_init_settings().ok();
+        let game_gain = initial_settings
+            .as_ref()
+            .map(|s| s.game_audio_gain_pct.clamp(0, MAX_GAME_GAIN_PCT))
+            .unwrap_or(100);
+        let mic_gain = initial_settings
+            .as_ref()
+            .map(|s| s.mic_audio_gain_pct.clamp(0, MAX_MIC_GAIN_PCT))
+            .unwrap_or(100);
+        let cooldown = initial_settings
+            .as_ref()
+            .map(|s| s.clip_cooldown_ms)
+            .unwrap_or(1_500);
         Self {
             db,
             events_tx,
             default_synthetic,
             default_data_dir,
+            game_gain_pct: Arc::new(AtomicU32::new(game_gain)),
+            mic_gain_pct: Arc::new(AtomicU32::new(mic_gain)),
+            clip_cooldown_ms: Arc::new(AtomicU32::new(cooldown)),
+            last_clip_trigger: Mutex::new(None),
+            disk_provider: Mutex::new(Arc::new(Win32DiskSpaceProvider)),
             session: Mutex::new(None),
         }
+    }
+
+    pub fn game_gain_pct(&self) -> u32 {
+        self.game_gain_pct.load(Ordering::Relaxed)
+    }
+
+    pub fn mic_gain_pct(&self) -> u32 {
+        self.mic_gain_pct.load(Ordering::Relaxed)
+    }
+
+    pub fn clip_cooldown_ms(&self) -> u32 {
+        self.clip_cooldown_ms.load(Ordering::Relaxed)
+    }
+
+    fn get_disk_provider(&self) -> Arc<dyn DiskSpaceProvider> {
+        self.disk_provider
+            .lock()
+            .map(|g| Arc::clone(&*g))
+            .unwrap_or_else(|_| Arc::new(Win32DiskSpaceProvider))
     }
 
     fn build_buffer(
@@ -494,11 +616,95 @@ impl MediaRecorderController {
             fps: session.fps,
             width: session.width,
             height: session.height,
+            game_id: session.game_id.clone(),
+            game_name: session.game_name.clone(),
         }
     }
 }
 
 impl RecorderController for MediaRecorderController {
+    fn set_track_gain(&self, track: &str, gain_pct: u32) -> Result<(), RecorderError> {
+        match track.to_ascii_lowercase().as_str() {
+            "game" | "loopback" | "system" => {
+                let clamped = gain_pct.clamp(0, MAX_GAME_GAIN_PCT);
+                self.game_gain_pct.store(clamped, Ordering::Relaxed);
+                info!(track = "game", gain_pct = clamped, "Updated live audio gain");
+                Ok(())
+            }
+            "mic" | "microphone" => {
+                let clamped = gain_pct.clamp(0, MAX_MIC_GAIN_PCT);
+                self.mic_gain_pct.store(clamped, Ordering::Relaxed);
+                info!(track = "mic", gain_pct = clamped, "Updated live audio gain");
+                Ok(())
+            }
+            other => Err(RecorderError::InvalidParams(format!(
+                "Unknown audio track '{other}' (expected 'game' or 'mic')"
+            ))),
+        }
+    }
+
+    fn apply_settings(&self, settings: &PrisSettings) -> Result<bool, RecorderError> {
+        self.game_gain_pct.store(
+            settings.game_audio_gain_pct.clamp(0, MAX_GAME_GAIN_PCT),
+            Ordering::Relaxed,
+        );
+        self.mic_gain_pct.store(
+            settings.mic_audio_gain_pct.clamp(0, MAX_MIC_GAIN_PCT),
+            Ordering::Relaxed,
+        );
+        self.clip_cooldown_ms
+            .store(settings.clip_cooldown_ms, Ordering::Relaxed);
+
+        let new_restart_cfg = RestartConfig::from(settings);
+        let required_capacity_ms = (u64::from(settings.clip_window.pre_roll_sec)
+            + u64::from(settings.clip_window.post_roll_sec)
+            + 15)
+            .saturating_mul(1_000);
+        let restart_params = {
+            let mut guard = self
+                .session
+                .lock()
+                .map_err(|_| RecorderError::Failed("recorder mutex poisoned".to_string()))?;
+            let Some(session) = guard.as_mut() else {
+                return Ok(false);
+            };
+            let current_capacity_ms = session
+                .pipeline
+                .lock()
+                .map(|p| p.buffer.capacity_ms())
+                .unwrap_or(0);
+            let old_capture_mode = session.restart_config.capture_mode;
+            let needs_capacity_resize = required_capacity_ms > current_capacity_ms;
+            // Always hot-update clip window without restarting video unless the ring buffer needs to grow.
+            session.default_pre_roll_sec = settings.clip_window.pre_roll_sec;
+            session.default_post_roll_sec = settings.clip_window.post_roll_sec;
+            if session.restart_config != new_restart_cfg || needs_capacity_resize {
+                let mut params = session.start_params.clone();
+                if old_capture_mode != new_restart_cfg.capture_mode {
+                    params.capture_mode_override = None;
+                }
+                Some(params)
+            } else {
+                None
+            }
+        };
+
+        if let Some(params) = restart_params {
+            info!("Restart-requiring recorder settings changed; restarting active session");
+            let _ = self.stop()?;
+            let _ = self.start(params)?;
+            return Ok(true);
+        }
+
+        Ok(false)
+    }
+
+    fn set_disk_provider(&self, provider: Arc<dyn DiskSpaceProvider>) {
+        if let Ok(mut guard) = self.disk_provider.lock() {
+            *guard = provider;
+        }
+    }
+
     fn start(&self, params: StartRecorderParams) -> Result<RecorderStatsResponse, RecorderError> {
         let mut session_guard = self
             .session
@@ -518,7 +724,21 @@ impl RecorderController for MediaRecorderController {
             .load_or_init_settings()
             .map_err(|e| RecorderError::Failed(format!("failed to load settings: {e}")))?;
 
+        self.game_gain_pct.store(
+            settings.game_audio_gain_pct.clamp(0, MAX_GAME_GAIN_PCT),
+            Ordering::Relaxed,
+        );
+        self.mic_gain_pct.store(
+            settings.mic_audio_gain_pct.clamp(0, MAX_MIC_GAIN_PCT),
+            Ordering::Relaxed,
+        );
+        self.clip_cooldown_ms
+            .store(settings.clip_cooldown_ms, Ordering::Relaxed);
+
+        let restart_config = RestartConfig::from(&settings);
         let synthetic = params.synthetic.unwrap_or(self.default_synthetic);
+        let game_id = params.game_id.clone();
+        let game_name = params.game_name.clone();
         let default_pre_roll_sec = params
             .pre_roll_sec
             .unwrap_or(settings.clip_window.pre_roll_sec);
@@ -628,6 +848,9 @@ impl RecorderController for MediaRecorderController {
                 audio_idx += 1;
             }
 
+            let active_game_label = game_name
+                .clone()
+                .unwrap_or_else(|| "Synthetic Test".to_string());
             let pipeline = Arc::new(Mutex::new(SharedPipeline {
                 buffer,
                 window_mgr: ClipWindowManager::new(),
@@ -638,7 +861,7 @@ impl RecorderController for MediaRecorderController {
                 encode_fps: SYNTH_FPS as f32,
                 dropped_frames: 0,
                 encoder_backend: "synthetic".to_string(),
-                active_game: Some("Synthetic Test".to_string()),
+                active_game: Some(active_game_label),
                 synthetic: true,
             }));
 
@@ -649,6 +872,8 @@ impl RecorderController for MediaRecorderController {
                 fps: SYNTH_FPS,
                 width: SYNTH_WIDTH,
                 height: SYNTH_HEIGHT,
+                game_id: game_id.clone(),
+                game_name: game_name.clone(),
             };
 
             let run_flag = Arc::clone(&running);
@@ -777,8 +1002,14 @@ impl RecorderController for MediaRecorderController {
 
             (pipeline, handle, None, SYNTH_FPS, SYNTH_WIDTH, SYNTH_HEIGHT)
         } else {
-            let started =
-                self.start_live_pipeline(&settings, buffer, &running, &pending_count, &exports)?;
+            let started = self.start_live_pipeline(
+                &settings,
+                &params,
+                buffer,
+                &running,
+                &pending_count,
+                &exports,
+            )?;
             (
                 started.pipeline,
                 started.loop_handle,
@@ -805,6 +1036,10 @@ impl RecorderController for MediaRecorderController {
             fps,
             width,
             height,
+            game_id,
+            game_name,
+            start_params: params,
+            restart_config,
             running,
             pending_count,
             pipeline,
@@ -919,6 +1154,7 @@ impl RecorderController for MediaRecorderController {
     }
 
     fn save_clip(&self, params: SaveClipParams) -> Result<SaveClipResponse, RecorderError> {
+        let disk = self.get_disk_provider();
         let (clip_id, out_path, trigger_window, immediate_pair, export_ctx) = {
             let guard = self
                 .session
@@ -927,6 +1163,47 @@ impl RecorderController for MediaRecorderController {
             let session = guard.as_ref().ok_or_else(|| {
                 RecorderError::NotReady("recorder is not running".to_string())
             })?;
+
+            // Disk space guard before triggering clip window.
+            if let Some(avail) = disk.available_bytes(&session.clip_folder) {
+                let path_str = session.clip_folder.to_string_lossy().to_string();
+                if avail < LOW_DISK_BLOCK_BYTES {
+                    let _ = self.events_tx.send(PrisEvent::DiskLow {
+                        available_bytes: avail,
+                        path: path_str,
+                    });
+                    return Err(RecorderError::NotReady(format!(
+                        "Insufficient disk space ({avail} bytes available)"
+                    )));
+                }
+                if avail < LOW_DISK_WARN_BYTES {
+                    let _ = self.events_tx.send(PrisEvent::DiskLow {
+                        available_bytes: avail,
+                        path: path_str,
+                    });
+                }
+            }
+
+            // Enforce clip cooldown for live sessions (bypassed for synthetic tests).
+            if !session.synthetic {
+                let cooldown_ms = self.clip_cooldown_ms.load(Ordering::Relaxed);
+                if cooldown_ms > 0 {
+                    let cooldown = Duration::from_millis(u64::from(cooldown_ms));
+                    let mut last_guard = self
+                        .last_clip_trigger
+                        .lock()
+                        .map_err(|_| RecorderError::Failed("cooldown mutex poisoned".to_string()))?;
+                    let now = Instant::now();
+                    if let Some(prev) = *last_guard {
+                        if now.duration_since(prev) < cooldown {
+                            return Err(RecorderError::NotReady(
+                                "Clip cooldown active".to_string(),
+                            ));
+                        }
+                    }
+                    *last_guard = Some(now);
+                }
+            }
 
             let pre_roll_sec = params.pre_roll_sec.unwrap_or(session.default_pre_roll_sec);
             let post_roll_sec = params.post_roll_sec.unwrap_or(session.default_post_roll_sec);
@@ -1096,13 +1373,23 @@ impl MediaRecorderController {
     fn start_live_pipeline(
         &self,
         settings: &pris_ipc::PrisSettings,
+        params: &StartRecorderParams,
         buffer: PacketBuffer,
         running: &Arc<AtomicBool>,
         pending_count: &Arc<AtomicUsize>,
         exports: &Arc<Mutex<Vec<PendingExportTask>>>,
     ) -> Result<StartedPipeline, RecorderError> {
         let fps = settings.video_fps.max(15);
-        let capture_mode = settings.capture_mode;
+        let capture_mode = params.capture_mode_override.unwrap_or(settings.capture_mode);
+        let target_hwnd = params.target_hwnd;
+        let target_pid = params.target_pid;
+        let capture_game_audio_only = settings.capture_game_audio_only;
+        let audio_output_device_id = settings.audio_output_device_id.clone();
+        let audio_input_device_id = settings.audio_input_device_id.clone();
+        let active_game_label = params
+            .game_name
+            .clone()
+            .unwrap_or_else(|| "Desktop".to_string());
         let bitrate_bps = settings.video_bitrate_kbps.saturating_mul(1_000);
 
         let pipeline = Arc::new(Mutex::new(SharedPipeline {
@@ -1115,7 +1402,7 @@ impl MediaRecorderController {
             encode_fps: 0.0,
             dropped_frames: 0,
             encoder_backend: "initializing".to_string(),
-            active_game: Some("Desktop".to_string()),
+            active_game: Some(active_game_label),
             synthetic: false,
         }));
 
@@ -1128,6 +1415,8 @@ impl MediaRecorderController {
             fps,
             width: 1280,
             height: 720,
+            game_id: params.game_id.clone(),
+            game_name: params.game_name.clone(),
         };
 
         let run_flag = Arc::clone(running);
@@ -1197,21 +1486,38 @@ impl MediaRecorderController {
                         LiveVideoSource::Dxgi(dxgi)
                     }
                     _ => {
-                        let mut wgc = WgcCapture::new(CaptureTarget::PrimaryMonitor);
-                        match wgc.start() {
-                            Ok(()) => LiveVideoSource::Wgc(wgc),
-                            Err(wgc_err) => {
-                                warn!(
-                                    "WGC capture failed to start ({wgc_err}); falling back to DXGI Desktop Duplication"
-                                );
-                                let mut dxgi = DxgiDupCapture::new(CaptureTarget::PrimaryMonitor);
-                                if let Err(dxgi_err) = dxgi.start() {
-                                    let _ = ready_tx.send(Err(RecorderError::Failed(format!(
-                                        "WGC ({wgc_err}) and DXGI ({dxgi_err}) capture both failed"
-                                    ))));
-                                    return;
+                        let window_attempt = target_hwnd.and_then(|hwnd| {
+                            let mut wgc = WgcCapture::new(CaptureTarget::WindowHandle(hwnd));
+                            match wgc.start() {
+                                Ok(()) => Some(LiveVideoSource::Wgc(wgc)),
+                                Err(err) => {
+                                    warn!(
+                                        hwnd,
+                                        "WGC window capture failed to start ({err}); falling back to PrimaryMonitor"
+                                    );
+                                    None
                                 }
-                                LiveVideoSource::Dxgi(dxgi)
+                            }
+                        });
+                        if let Some(src) = window_attempt {
+                            src
+                        } else {
+                            let mut wgc = WgcCapture::new(CaptureTarget::PrimaryMonitor);
+                            match wgc.start() {
+                                Ok(()) => LiveVideoSource::Wgc(wgc),
+                                Err(wgc_err) => {
+                                    warn!(
+                                        "WGC capture failed to start ({wgc_err}); falling back to DXGI Desktop Duplication"
+                                    );
+                                    let mut dxgi = DxgiDupCapture::new(CaptureTarget::PrimaryMonitor);
+                                    if let Err(dxgi_err) = dxgi.start() {
+                                        let _ = ready_tx.send(Err(RecorderError::Failed(format!(
+                                            "WGC ({wgc_err}) and DXGI ({dxgi_err}) capture both failed"
+                                        ))));
+                                        return;
+                                    }
+                                    LiveVideoSource::Dxgi(dxgi)
+                                }
                             }
                         }
                     }
@@ -1323,6 +1629,9 @@ impl MediaRecorderController {
                 let mut encode_errors: u64 = 0;
                 let mut capture_fps_cached: f32 = 0.0;
                 let mut encode_fps_cached: f32 = 0.0;
+                let mut prev_dropped_frames: u64 = 0;
+                let mut high_drop_streak: u32 = 0;
+                let mut last_overload_emit: Option<Instant> = None;
 
                 while run_flag.load(Ordering::Relaxed) {
                     let now_ms = session_start.elapsed().as_millis() as u64;
@@ -1380,6 +1689,7 @@ impl MediaRecorderController {
 
                     let mut extracted = Vec::new();
                     let mut stats_event = None;
+                    let mut overload_event = None;
 
                     if need_lock {
                         let cfr_stats = cfr.cfr_stats();
@@ -1451,6 +1761,27 @@ impl MediaRecorderController {
                                         encode_fps: st.encode_fps,
                                         dropped_frames: st.dropped_frames,
                                     });
+
+                                    let dropped_delta =
+                                        st.dropped_frames.saturating_sub(prev_dropped_frames);
+                                    prev_dropped_frames = st.dropped_frames;
+                                    if dropped_delta >= 15 {
+                                        high_drop_streak = high_drop_streak.saturating_add(1);
+                                    } else {
+                                        high_drop_streak = 0;
+                                    }
+                                    if high_drop_streak >= 3
+                                        && last_overload_emit
+                                            .map(|t| t.elapsed() >= Duration::from_secs(30))
+                                            .unwrap_or(true)
+                                    {
+                                        high_drop_streak = 0;
+                                        last_overload_emit = Some(Instant::now());
+                                        overload_event = Some(PrisEvent::GpuOverload {
+                                            dropped_frames: st.dropped_frames,
+                                            downgraded_preset: Some("reduced-bitrate".to_string()),
+                                        });
+                                    }
                                 }
 
                                 if need_health {
@@ -1474,6 +1805,10 @@ impl MediaRecorderController {
                     }
 
                     if let Some(ev) = stats_event {
+                        let _ = events_tx.send(ev);
+                    }
+                    if let Some(ev) = overload_event {
+                        warn!("GPU/encoder overload detected; emitting GpuOverload event");
                         let _ = events_tx.send(ev);
                     }
                     for (clip_id, ready, slice) in extracted {
@@ -1569,6 +1904,7 @@ impl MediaRecorderController {
             has_mixed: bool,
             mixed_asc: Vec<u8>,
             has_loopback: bool,
+            used_proc_loopback: bool,
             loopback_asc: Vec<u8>,
             has_mic: bool,
             mic_asc: Vec<u8>,
@@ -1577,32 +1913,114 @@ impl MediaRecorderController {
         let audio_run_flag = Arc::clone(running);
         let audio_pipe_ref = Arc::clone(&pipeline);
         let audio_session_start = init_info.session_start;
+        let audio_game_gain = Arc::clone(&self.game_gain_pct);
+        let audio_mic_gain = Arc::clone(&self.mic_gain_pct);
         let (audio_init_tx, audio_init_rx) = std::sync::mpsc::sync_channel::<AudioInitInfo>(1);
 
         let audio_thread = match thread::Builder::new()
             .name("pris-live-audio".to_string())
             .spawn(move || {
-                let audio_fmt = AudioFormat::new(AUDIO_SAMPLE_RATE, AUDIO_CHANNELS);
-                let mut loopback = WasapiDeviceSource::new_system_loopback(2, None, audio_fmt)
-                    .with_clock(audio_session_start);
-                let mut loopback_enc = MfAudioEncoder::new(AudioEncoderConfig::default());
-                let has_loopback = match loopback.start() {
-                    Ok(()) => match loopback_enc.start() {
-                        Ok(()) => true,
-                        Err(err) => {
-                            warn!("MF loopback audio encoder failed to start: {err}");
-                            let _ = loopback.stop();
-                            false
+                enum LoopbackCapture {
+                    Process(WasapiProcessLoopbackSource),
+                    Device(WasapiDeviceSource),
+                }
+
+                impl LoopbackCapture {
+                    fn drain_frames(&self) -> Vec<pris_media::audio::AudioFrame> {
+                        match self {
+                            Self::Process(s) => s.drain_frames(),
+                            Self::Device(s) => s.drain_frames(),
                         }
-                    },
-                    Err(err) => {
-                        warn!("WASAPI system loopback failed to start: {err}");
-                        false
+                    }
+                    fn stop(&mut self) -> Result<(), MediaError> {
+                        match self {
+                            Self::Process(s) => s.stop(),
+                            Self::Device(s) => s.stop(),
+                        }
+                    }
+                }
+
+                let audio_fmt = AudioFormat::new(AUDIO_SAMPLE_RATE, AUDIO_CHANNELS);
+                let mut loopback_enc = MfAudioEncoder::new(AudioEncoderConfig::default());
+                let (mut loopback_opt, used_proc_loopback) = if capture_game_audio_only {
+                    if let Some(pid) = target_pid {
+                        let mut proc_src = WasapiProcessLoopbackSource::new(2, pid, audio_fmt)
+                            .with_clock(audio_session_start);
+                        match proc_src.start() {
+                            Ok(()) => (Some(LoopbackCapture::Process(proc_src)), true),
+                            Err(err) => {
+                                warn!(
+                                    pid,
+                                    "WASAPI process loopback failed to start ({err}); falling back to system loopback"
+                                );
+                                let mut dev_src = WasapiDeviceSource::new_system_loopback(
+                                    2,
+                                    audio_output_device_id.clone(),
+                                    audio_fmt,
+                                )
+                                .with_clock(audio_session_start);
+                                match dev_src.start() {
+                                    Ok(()) => (Some(LoopbackCapture::Device(dev_src)), false),
+                                    Err(dev_err) => {
+                                        warn!("WASAPI system loopback failed to start: {dev_err}");
+                                        (None, false)
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        let mut dev_src = WasapiDeviceSource::new_system_loopback(
+                            2,
+                            audio_output_device_id.clone(),
+                            audio_fmt,
+                        )
+                        .with_clock(audio_session_start);
+                        match dev_src.start() {
+                            Ok(()) => (Some(LoopbackCapture::Device(dev_src)), false),
+                            Err(err) => {
+                                warn!("WASAPI system loopback failed to start: {err}");
+                                (None, false)
+                            }
+                        }
+                    }
+                } else {
+                    let mut dev_src = WasapiDeviceSource::new_system_loopback(
+                        2,
+                        audio_output_device_id.clone(),
+                        audio_fmt,
+                    )
+                    .with_clock(audio_session_start);
+                    match dev_src.start() {
+                        Ok(()) => (Some(LoopbackCapture::Device(dev_src)), false),
+                        Err(err) => {
+                            warn!("WASAPI system loopback failed to start: {err}");
+                            (None, false)
+                        }
                     }
                 };
 
-                let mut mic = WasapiDeviceSource::new_microphone(3, None, audio_fmt)
-                    .with_clock(audio_session_start);
+                let has_loopback = if loopback_opt.is_some() {
+                    match loopback_enc.start() {
+                        Ok(()) => true,
+                        Err(err) => {
+                            warn!("MF loopback audio encoder failed to start: {err}");
+                            if let Some(ref mut src) = loopback_opt {
+                                let _ = src.stop();
+                            }
+                            loopback_opt = None;
+                            false
+                        }
+                    }
+                } else {
+                    false
+                };
+
+                let mut mic = WasapiDeviceSource::new_microphone(
+                    3,
+                    audio_input_device_id.clone(),
+                    audio_fmt,
+                )
+                .with_clock(audio_session_start);
                 let mut mic_enc = MfAudioEncoder::new(AudioEncoderConfig::default());
                 let has_mic = match mic.start() {
                     Ok(()) => match mic_enc.start() {
@@ -1640,6 +2058,7 @@ impl MediaRecorderController {
                         Vec::new()
                     },
                     has_loopback,
+                    used_proc_loopback,
                     loopback_asc: if has_loopback {
                         loopback_enc.audio_specific_config().to_vec()
                     } else {
@@ -1666,31 +2085,37 @@ impl MediaRecorderController {
 
                 while audio_run_flag.load(Ordering::Relaxed) {
                     let mut audio_packets = Vec::new();
+                    let cur_game_gain = audio_game_gain.load(Ordering::Relaxed);
+                    let cur_mic_gain = audio_mic_gain.load(Ordering::Relaxed);
                     if has_loopback {
-                        for frame in loopback.drain_frames() {
-                            for &s in &frame.samples_i16 {
-                                loopback_peak = loopback_peak.max((s as i32).abs());
-                            }
-                            if has_mixed {
-                                mix_loopback_q.extend(&frame.samples_i16);
-                            }
-                            match loopback_enc.encode_pcm_i16(2, &frame.samples_i16, frame.pts_ms) {
-                                Ok(pkts) => audio_packets.extend(pkts),
-                                Err(err) => {
-                                    warn!("Loopback encode_pcm_i16 failed: {err}");
+                        if let Some(ref loopback) = loopback_opt {
+                            for frame in loopback.drain_frames() {
+                                let gained = apply_gain_i16(&frame.samples_i16, cur_game_gain);
+                                for &s in &gained {
+                                    loopback_peak = loopback_peak.max((s as i32).abs());
+                                }
+                                if has_mixed {
+                                    mix_loopback_q.extend(&gained);
+                                }
+                                match loopback_enc.encode_pcm_i16(2, &gained, frame.pts_ms) {
+                                    Ok(pkts) => audio_packets.extend(pkts),
+                                    Err(err) => {
+                                        warn!("Loopback encode_pcm_i16 failed: {err}");
+                                    }
                                 }
                             }
                         }
                     }
                     if has_mic {
                         for frame in mic.drain_frames() {
-                            for &s in &frame.samples_i16 {
+                            let gained = apply_gain_i16(&frame.samples_i16, cur_mic_gain);
+                            for &s in &gained {
                                 mic_peak = mic_peak.max((s as i32).abs());
                             }
                             if has_mixed {
-                                mix_mic_q.extend(&frame.samples_i16);
+                                mix_mic_q.extend(&gained);
                             }
-                            match mic_enc.encode_pcm_i16(3, &frame.samples_i16, frame.pts_ms) {
+                            match mic_enc.encode_pcm_i16(3, &gained, frame.pts_ms) {
                                 Ok(pkts) => audio_packets.extend(pkts),
                                 Err(err) => {
                                     warn!("Microphone encode_pcm_i16 failed: {err}");
@@ -1811,8 +2236,15 @@ impl MediaRecorderController {
                         }
                         Err(err) => warn!("Loopback encoder flush failed: {err}"),
                     }
-                    if let Err(err) = loopback.stop() {
-                        warn!("WASAPI loopback stop error: {err}");
+                    if let Some(ref mut loopback) = loopback_opt {
+                        if let Err(err) = loopback.stop() {
+                            let kind = if used_proc_loopback {
+                                "process loopback"
+                            } else {
+                                "system loopback"
+                            };
+                            warn!("WASAPI {kind} stop error: {err}");
+                        }
                     }
                     if let Err(err) = loopback_enc.stop() {
                         warn!("MF loopback encoder stop error: {err}");
@@ -1864,6 +2296,7 @@ impl MediaRecorderController {
                     has_mixed: false,
                     mixed_asc: Vec::new(),
                     has_loopback: false,
+                    used_proc_loopback: false,
                     loopback_asc: Vec::new(),
                     has_mic: false,
                     mic_asc: Vec::new(),
@@ -1887,15 +2320,24 @@ impl MediaRecorderController {
                         active_tracks.push("Mixed Audio (track 1, default)");
                     }
                     if audio_init.has_loopback {
+                        let track_label = if audio_init.used_proc_loopback {
+                            "Game Audio"
+                        } else {
+                            "System Loopback"
+                        };
                         st.buffer.register_audio_track(
                             2,
-                            "System Loopback",
+                            track_label,
                             AUDIO_SAMPLE_RATE,
                             AUDIO_CHANNELS,
                             AudioCodec::Aac,
                             audio_init.loopback_asc,
                         );
-                        active_tracks.push("System Loopback (track 2)");
+                        active_tracks.push(if audio_init.used_proc_loopback {
+                            "Game Audio (track 2, process loopback)"
+                        } else {
+                            "System Loopback (track 2)"
+                        });
                     }
                     if audio_init.has_mic {
                         st.buffer.register_audio_track(
@@ -1971,10 +2413,14 @@ fn build_clip_record(
     slice: &ClipSlice,
     summary: &WriteSummary,
 ) -> ClipRecord {
-    let title = ready
-        .label
-        .clone()
-        .unwrap_or_else(|| format!("Clip {clip_id}"));
+    let title = ready.label.clone().unwrap_or_else(|| {
+        if let Some(ref name) = ctx.game_name {
+            if !name.trim().is_empty() {
+                return format!("{} — {}", name, Utc::now().format("%Y-%m-%d %H:%M"));
+            }
+        }
+        format!("Clip {clip_id}")
+    });
     let audio_tracks_meta: Vec<serde_json::Value> = slice
         .audio_tracks
         .iter()
@@ -1999,7 +2445,7 @@ fn build_clip_record(
         id: clip_id,
         title,
         file_path: summary.output_path.clone(),
-        game_id: None,
+        game_id: ctx.game_id.clone(),
         session_id: None,
         duration_ms: summary.duration_ms as i64,
         trigger_at_ms: ready.window.trigger_at_ms as i64,
@@ -2063,6 +2509,8 @@ fn spawn_export_task(
         fps: ctx.fps,
         width: ctx.width,
         height: ctx.height,
+        game_id: ctx.game_id.clone(),
+        game_name: ctx.game_name.clone(),
     };
     let handle = thread::Builder::new()
         .name("pris-clip-persist".to_string())

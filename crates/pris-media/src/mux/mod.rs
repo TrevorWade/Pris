@@ -79,9 +79,10 @@ mod tests {
         assert_eq!(info.video_tracks[0].height, 720);
         assert!(info.video_tracks[0].has_avcc);
         assert_eq!(info.audio_tracks.len(), 3);
-        assert_eq!(info.audio_tracks[0].handler_name, "Game Process");
-        assert_eq!(info.audio_tracks[1].handler_name, "System Loopback");
-        assert_eq!(info.audio_tracks[2].handler_name, "Microphone");
+        // Default track (index 0) is placed last so Windows Media Foundation's LIFO track list selects it.
+        assert_eq!(info.audio_tracks[0].handler_name, "System Loopback");
+        assert_eq!(info.audio_tracks[1].handler_name, "Microphone");
+        assert_eq!(info.audio_tracks[2].handler_name, "Game Process");
         for track in &info.audio_tracks {
             assert_eq!(track.codec, "mp4a");
             assert!(track.has_esds);

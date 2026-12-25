@@ -406,32 +406,7 @@ fn run_device_capture_loop(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn drain_capture_packets(
-    capture_client: &IAudioCaptureClient,
-    track_id: u8,
-    kind: AudioTrackKind,
-    src_format: &super::SourcePcmFormat,
-    target_format: AudioFormat,
-    started: Instant,
-    queue: &Mutex<VecDeque<AudioFrame>>,
-    stats: &Mutex<NodeStats>,
-    frames_emitted: &mut u64,
-) {
-    let _ = drain_capture_packets_counted(
-        capture_client,
-        track_id,
-        kind,
-        src_format,
-        target_format,
-        started,
-        queue,
-        stats,
-        frames_emitted,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn drain_capture_packets_counted(
+pub(crate) fn drain_capture_packets_counted(
     capture_client: &IAudioCaptureClient,
     track_id: u8,
     kind: AudioTrackKind,
@@ -492,11 +467,11 @@ fn drain_capture_packets_counted(
     total_samples_per_ch
 }
 
-fn elapsed_samples_for_us(elapsed_us: u64, sample_rate: u32) -> u64 {
+pub(crate) fn elapsed_samples_for_us(elapsed_us: u64, sample_rate: u32) -> u64 {
     ((elapsed_us as u128 * sample_rate.max(1) as u128) / 1_000_000) as u64
 }
 
-fn advance_emitted_samples(
+pub(crate) fn advance_emitted_samples(
     emitted_samples_per_ch: &mut u64,
     real_samples_per_ch: u64,
     elapsed_samples_per_ch: u64,
@@ -508,7 +483,7 @@ fn advance_emitted_samples(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn emit_silence_fill_if_behind(
+pub(crate) fn emit_silence_fill_if_behind(
     track_id: u8,
     kind: AudioTrackKind,
     target_format: AudioFormat,

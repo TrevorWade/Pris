@@ -1,4 +1,7 @@
-use super::wasapi_device::{drain_capture_packets, HandleGuard};
+use super::wasapi_device::{
+    advance_emitted_samples, drain_capture_packets_counted, elapsed_samples_for_us,
+    emit_silence_fill_if_behind, HandleGuard,
+};
 use super::{AudioFormat, AudioFrame, AudioTrackKind, ComGuard, SampleEncoding, SourcePcmFormat};
 use crate::{AudioSource, MediaError, NodeStats, PipelineNode};
 use std::collections::VecDeque;
@@ -43,6 +46,7 @@ pub struct WasapiProcessLoopbackSource {
     track_id: u8,
     target_pid: u32,
     format: AudioFormat,
+    clock_start: Option<Instant>,
     running: Arc<AtomicBool>,
     queue: Arc<Mutex<VecDeque<AudioFrame>>>,
     stats: Arc<Mutex<NodeStats>>,
@@ -57,11 +61,18 @@ impl WasapiProcessLoopbackSource {
             track_id,
             target_pid,
             format,
+            clock_start: None,
             running: Arc::new(AtomicBool::new(false)),
             queue: Arc::new(Mutex::new(VecDeque::new())),
             stats: Arc::new(Mutex::new(NodeStats::default())),
             worker: None,
         }
+    }
+
+    /// Configures a shared session start `Instant` so audio PTS aligns with video and mic capture.
+    pub fn with_clock(mut self, start_instant: Instant) -> Self {
+        self.clock_start = Some(start_instant);
+        self
     }
 
     pub fn track_id(&self) -> u8 {
@@ -125,6 +136,7 @@ impl PipelineNode for WasapiProcessLoopbackSource {
         let track_id = self.track_id;
         let target_pid = self.target_pid;
         let target_format = self.format;
+        let clock_start = self.clock_start;
 
         let handle = thread::Builder::new()
             .name(format!("pris-wasapi-pid-{target_pid}"))
@@ -133,6 +145,7 @@ impl PipelineNode for WasapiProcessLoopbackSource {
                     track_id,
                     target_pid,
                     target_format,
+                    clock_start,
                     &running,
                     &queue,
                     &stats,
@@ -187,9 +200,42 @@ impl Drop for WasapiProcessLoopbackSource {
     }
 }
 
+struct SharedEvent(Mutex<Option<isize>>);
+
+impl SharedEvent {
+    fn new(handle: HANDLE) -> Self {
+        Self(Mutex::new(Some(handle.0 as isize)))
+    }
+
+    fn signal(&self) -> windows::core::Result<()> {
+        let Ok(guard) = self.0.lock() else {
+            return Ok(());
+        };
+        if let Some(raw) = *guard {
+            let event = HANDLE(raw as *mut core::ffi::c_void);
+            unsafe { SetEvent(event)? };
+        }
+        Ok(())
+    }
+
+    fn close(&self) {
+        if let Ok(mut guard) = self.0.lock() {
+            if let Some(raw) = guard.take() {
+                let _guard = HandleGuard(HANDLE(raw as *mut core::ffi::c_void));
+            }
+        }
+    }
+}
+
+impl Drop for SharedEvent {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
 #[implement(IActivateAudioInterfaceCompletionHandler, IAgileObject)]
 struct ActivationCompletionHandler {
-    done_event: isize,
+    done_event: Arc<SharedEvent>,
 }
 
 impl IAgileObject_Impl for ActivationCompletionHandler_Impl {}
@@ -199,8 +245,7 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for ActivationCompletionHandl
         &self,
         _activateoperation: Ref<IActivateAudioInterfaceAsyncOperation>,
     ) -> windows::core::Result<()> {
-        let event = HANDLE(self.done_event as *mut core::ffi::c_void);
-        unsafe { SetEvent(event) }
+        self.done_event.signal()
     }
 }
 
@@ -216,8 +261,10 @@ fn activate_process_loopback_client(target_pid: u32) -> Result<IAudioClient, Med
     };
 
     // Borrowed stack pointer valid until after WaitForSingleObject completes.
-    // Never call PropVariantClear on this PROPVARIANT.
-    let prop_variant = PROPVARIANT {
+    // Wrap the entire PROPVARIANT in ManuallyDrop so Drop NEVER invokes PropVariantClear /
+    // CoTaskMemFree on the stack-allocated `activation_params` pointer (which causes
+    // STATUS_HEAP_CORRUPTION 0xC0000374).
+    let prop_variant = ManuallyDrop::new(PROPVARIANT {
         Anonymous: PROPVARIANT_0 {
             Anonymous: ManuallyDrop::new(PROPVARIANT_0_0 {
                 vt: VT_BLOB,
@@ -233,16 +280,16 @@ fn activate_process_loopback_client(target_pid: u32) -> Result<IAudioClient, Med
                 },
             }),
         },
-    };
+    });
 
     let done_event = unsafe {
         CreateEventW(None, true, false, None)
             .map_err(|e| MediaError::Other(format!("CreateEventW failed: {e}")))?
     };
-    let _event_guard = HandleGuard(done_event);
+    let shared_event = Arc::new(SharedEvent::new(done_event));
 
     let handler: IActivateAudioInterfaceCompletionHandler = ActivationCompletionHandler {
-        done_event: done_event.0 as isize,
+        done_event: Arc::clone(&shared_event),
     }
     .into();
 
@@ -250,10 +297,11 @@ fn activate_process_loopback_client(target_pid: u32) -> Result<IAudioClient, Med
         ActivateAudioInterfaceAsync(
             VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
             &IAudioClient::IID,
-            Some(&prop_variant),
+            Some(&*prop_variant),
             &handler,
         )
         .map_err(|e| {
+            shared_event.close();
             MediaError::Other(format!(
                 "ActivateAudioInterfaceAsync(process loopback) unsupported or failed (requires Windows 10 2004+): {e}"
             ))
@@ -261,6 +309,8 @@ fn activate_process_loopback_client(target_pid: u32) -> Result<IAudioClient, Med
     };
 
     let wait_res = unsafe { WaitForSingleObject(done_event, ACTIVATE_TIMEOUT_MS) };
+    // Clear and close the handle under mutex so a late ActivateCompleted callback cannot touch a reused handle.
+    shared_event.close();
     if wait_res != WAIT_OBJECT_0 {
         return Err(MediaError::Other(format!(
             "Timed out waiting for process loopback activation for PID {target_pid}"
@@ -293,10 +343,12 @@ fn activate_process_loopback_client(target_pid: u32) -> Result<IAudioClient, Med
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_process_loopback_loop(
     track_id: u8,
     target_pid: u32,
     target_format: AudioFormat,
+    clock_start: Option<Instant>,
     running: &AtomicBool,
     queue: &Mutex<VecDeque<AudioFrame>>,
     stats: &Mutex<NodeStats>,
@@ -370,16 +422,29 @@ fn run_process_loopback_loop(
         encoding: SampleEncoding::Pcm16,
     };
 
-    let started = Instant::now();
+    let started = clock_start.unwrap_or_else(Instant::now);
     let mut frames_emitted: u64 = 0;
+    let mut emitted_samples_per_ch: u64 = 0;
 
     while running.load(Ordering::SeqCst) {
         let wait = unsafe { WaitForSingleObject(event, WAIT_TIMEOUT_MS) };
         if wait != WAIT_OBJECT_0 {
+            let elapsed_us = started.elapsed().as_micros() as u64;
+            emit_silence_fill_if_behind(
+                track_id,
+                AudioTrackKind::GameProcess,
+                target_format,
+                started,
+                elapsed_us,
+                &mut emitted_samples_per_ch,
+                queue,
+                stats,
+                &mut frames_emitted,
+            );
             continue;
         }
 
-        drain_capture_packets(
+        let real_samples_per_ch = drain_capture_packets_counted(
             &capture_client,
             track_id,
             AudioTrackKind::GameProcess,
@@ -390,6 +455,30 @@ fn run_process_loopback_loop(
             stats,
             &mut frames_emitted,
         );
+        if real_samples_per_ch > 0 {
+            let elapsed_samples_per_ch = elapsed_samples_for_us(
+                started.elapsed().as_micros() as u64,
+                target_format.sample_rate,
+            );
+            advance_emitted_samples(
+                &mut emitted_samples_per_ch,
+                real_samples_per_ch,
+                elapsed_samples_per_ch,
+            );
+        } else {
+            let elapsed_us = started.elapsed().as_micros() as u64;
+            emit_silence_fill_if_behind(
+                track_id,
+                AudioTrackKind::GameProcess,
+                target_format,
+                started,
+                elapsed_us,
+                &mut emitted_samples_per_ch,
+                queue,
+                stats,
+                &mut frames_emitted,
+            );
+        }
     }
 
     let _ = unsafe { audio_client.Stop() };
@@ -413,5 +502,20 @@ mod tests {
         assert_eq!(src.track_id(), 3);
         assert_eq!(src.target_pid(), 1234);
         assert_eq!(src.format(), AudioFormat::default());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn process_loopback_start_and_stop_does_not_corrupt_heap() {
+        let mut src = WasapiProcessLoopbackSource::new(2, std::process::id(), AudioFormat::default());
+        match src.start() {
+            Ok(()) => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                let _ = src.stop();
+            }
+            Err(err) => {
+                println!("Process loopback unavailable in this environment: {err}");
+            }
+        }
     }
 }

@@ -4,4 +4,4 @@ import type { CaptureModeKind } from "./CaptureModeKind";
 import type { ClipWindowConfig } from "./ClipWindowConfig";
 import type { ShareProviderKind } from "./ShareProviderKind";
 
-export type PrisSettings = { captureMode: CaptureModeKind, bufferBackend: BufferBackendKind, clipWindow: ClipWindowConfig, clipFolder: string, shareProvider: ShareProviderKind, videoFps: number, videoBitrateKbps: number, };
+export type PrisSettings = { captureMode: CaptureModeKind, bufferBackend: BufferBackendKind, clipWindow: ClipWindowConfig, clipFolder: string, shareProvider: ShareProviderKind, videoFps: number, videoBitrateKbps: number, autoRecordGames: boolean, launchOnStartup: boolean, minimizeToTray: boolean, clipHotkey: string, desktopFallback: boolean, audioOutputDeviceId: string | null, audioInputDeviceId: string | null, captureGameAudioOnly: boolean, gameAudioGainPct: number, micAudioGainPct: number, clipCooldownMs: number, };

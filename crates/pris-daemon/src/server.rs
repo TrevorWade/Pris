@@ -1,5 +1,8 @@
 use crate::db::Database;
+use crate::hotkey::HotkeyManager;
 use crate::recorder::{RecorderController, RecorderError, StartRecorderParams};
+use crate::spawn_clip_hotkey;
+use crate::state_machine::{PinnedTarget, RecordingStateMachine};
 use futures_util::{SinkExt, StreamExt};
 use pris_ipc::protocol::error_codes;
 use pris_ipc::{
@@ -9,7 +12,7 @@ use pris_ipc::{
 };
 use serde::Deserialize;
 use serde_json::Value;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, mpsc, watch};
@@ -29,6 +32,9 @@ pub struct AppState {
     pub recorder: Arc<dyn RecorderController>,
     pub events_tx: broadcast::Sender<PrisEvent>,
     pub shutdown_tx: watch::Sender<bool>,
+    pub hotkey_mgr: Arc<Mutex<Option<HotkeyManager>>>,
+    pub hotkey_enabled: bool,
+    pub state_machine: Arc<Mutex<RecordingStateMachine>>,
 }
 
 pub fn event_notification_method(event: &PrisEvent) -> &'static str {
@@ -43,6 +49,7 @@ pub fn event_notification_method(event: &PrisEvent) -> &'static str {
         PrisEvent::DiskLow { .. } => "events.diskLow",
         PrisEvent::GpuOverload { .. } => "events.gpuOverload",
         PrisEvent::TargetDetected { .. } => "events.targetDetected",
+        PrisEvent::TargetBlocked { .. } => "events.targetBlocked",
         PrisEvent::PipelineStats { .. } => "events.pipelineStats",
     }
 }
@@ -195,6 +202,13 @@ struct GetClipParams {
     id: String,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SetTrackGainParams {
+    track: String,
+    gain_pct: u32,
+}
+
 fn send_rpc_response(tx: &mpsc::UnboundedSender<String>, response: &JsonRpcResponse) {
     match serde_json::to_string(response) {
         Ok(payload) => {
@@ -261,8 +275,10 @@ fn dispatch_async(raw: String, state: Arc<AppState>, tx: mpsc::UnboundedSender<S
         | "recorder.start"
         | "recorder.stop"
         | "recorder.saveClip"
+        | "recorder.setTarget"
         | "audio.listDevices"
         | "audio.listProcessSessions"
+        | "audio.setTrackGain"
         | "library.listClips"
         | "library.getClip" => {
             let method = req.method.clone();
@@ -329,8 +345,29 @@ fn dispatch_blocking(req: JsonRpcRequest, state: &AppState) -> JsonRpcResponse {
                     );
                 }
             };
+            let prev_hotkey = state.db.load_or_init_settings().ok().map(|s| s.clip_hotkey);
             match state.db.save_settings(&settings) {
-                Ok(()) => to_ok_response(id, &settings),
+                Ok(()) => {
+                    if let Err(err) = state.recorder.apply_settings(&settings) {
+                        warn!("Failed to apply updated settings to recorder: {err}");
+                    }
+                    if state.hotkey_enabled
+                        && prev_hotkey.as_deref() != Some(settings.clip_hotkey.as_str())
+                    {
+                        if let Ok(mut guard) = state.hotkey_mgr.lock() {
+                            if let Some(old) = guard.take() {
+                                old.shutdown();
+                            }
+                            if !settings.clip_hotkey.trim().is_empty() {
+                                *guard = spawn_clip_hotkey(
+                                    settings.clip_hotkey.clone(),
+                                    Arc::clone(&state.recorder),
+                                );
+                            }
+                        }
+                    }
+                    to_ok_response(id, &settings)
+                }
                 Err(err) => JsonRpcResponse::err(id, JsonRpcError::internal(err.to_string())),
             }
         }
@@ -339,15 +376,37 @@ fn dispatch_blocking(req: JsonRpcRequest, state: &AppState) -> JsonRpcResponse {
                 Ok(p) => p,
                 Err(err) => return JsonRpcResponse::err(id, err),
             };
+            if let Ok(mut sm) = state.state_machine.lock() {
+                sm.set_manual_override(true);
+            }
             match state.recorder.start(params) {
                 Ok(stats) => to_ok_response(id, &stats),
-                Err(err) => JsonRpcResponse::err(id, recorder_error_to_rpc(err)),
+                Err(err) => {
+                    if !state.recorder.is_recording() {
+                        if let Ok(mut sm) = state.state_machine.lock() {
+                            sm.set_manual_override(false);
+                        }
+                    }
+                    JsonRpcResponse::err(id, recorder_error_to_rpc(err))
+                }
             }
         }
-        "recorder.stop" => match state.recorder.stop() {
-            Ok(res) => to_ok_response(id, &res),
-            Err(err) => JsonRpcResponse::err(id, recorder_error_to_rpc(err)),
-        },
+        "recorder.stop" => {
+            // Keep state_machine lock across stop so background tick() cannot restart mid-stop.
+            let _sm_guard = state.state_machine.lock();
+            if let Ok(mut sm) = _sm_guard {
+                sm.set_manual_override(false);
+                match state.recorder.stop() {
+                    Ok(res) => to_ok_response(id, &res),
+                    Err(err) => JsonRpcResponse::err(id, recorder_error_to_rpc(err)),
+                }
+            } else {
+                match state.recorder.stop() {
+                    Ok(res) => to_ok_response(id, &res),
+                    Err(err) => JsonRpcResponse::err(id, recorder_error_to_rpc(err)),
+                }
+            }
+        }
         "recorder.saveClip" => {
             let params: SaveClipParams = match parse_optional_params(req.params) {
                 Ok(p) => p,
@@ -358,6 +417,25 @@ fn dispatch_blocking(req: JsonRpcRequest, state: &AppState) -> JsonRpcResponse {
                 Err(err) => JsonRpcResponse::err(id, recorder_error_to_rpc(err)),
             }
         }
+        "recorder.setTarget" => {
+            let params: PinnedTarget = match parse_optional_params(req.params) {
+                Ok(p) => p,
+                Err(err) => return JsonRpcResponse::err(id, err),
+            };
+            let pinned = match state.state_machine.lock() {
+                Ok(mut sm) => {
+                    sm.set_pinned_target(params);
+                    sm.pinned_target().cloned()
+                }
+                Err(_) => {
+                    return JsonRpcResponse::err(
+                        id,
+                        JsonRpcError::internal("state machine mutex poisoned"),
+                    );
+                }
+            };
+            to_ok_response(id, &serde_json::json!({ "pinned": pinned }))
+        }
         "audio.listDevices" => match state.recorder.list_audio_devices() {
             Ok(devices) => to_ok_response(id, &devices),
             Err(err) => JsonRpcResponse::err(id, recorder_error_to_rpc(err)),
@@ -366,6 +444,38 @@ fn dispatch_blocking(req: JsonRpcRequest, state: &AppState) -> JsonRpcResponse {
             Ok(sessions) => to_ok_response(id, &sessions),
             Err(err) => JsonRpcResponse::err(id, recorder_error_to_rpc(err)),
         },
+        "audio.setTrackGain" => {
+            let raw_params = match req.params {
+                Some(p) => p,
+                None => {
+                    return JsonRpcResponse::err(
+                        id,
+                        JsonRpcError::invalid_params(
+                            "audio.setTrackGain requires { track, gainPct }",
+                        ),
+                    );
+                }
+            };
+            let params: SetTrackGainParams = match serde_json::from_value(raw_params) {
+                Ok(p) => p,
+                Err(err) => {
+                    return JsonRpcResponse::err(
+                        id,
+                        JsonRpcError::invalid_params(format!("Invalid params: {err}")),
+                    );
+                }
+            };
+            match state.recorder.set_track_gain(&params.track, params.gain_pct) {
+                Ok(()) => to_ok_response(
+                    id,
+                    &serde_json::json!({
+                        "track": params.track,
+                        "gainPct": params.gain_pct,
+                    }),
+                ),
+                Err(err) => JsonRpcResponse::err(id, recorder_error_to_rpc(err)),
+            }
+        }
         "library.listClips" => {
             let params: ListClipsParams = match parse_optional_params(req.params) {
                 Ok(p) => p,

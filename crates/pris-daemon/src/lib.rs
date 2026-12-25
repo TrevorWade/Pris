@@ -2,20 +2,27 @@ pub mod config;
 pub mod db;
 pub mod hotkey;
 pub mod logging;
+pub mod os_guards;
 pub mod recorder;
 pub mod server;
 pub mod sound;
+pub mod state_machine;
 
 use crate::config::DaemonConfig;
 use crate::db::Database;
 use crate::hotkey::HotkeyManager;
+use crate::os_guards::{OsLifecycleEvent, OsLifecycleMonitor, Win32DiskSpaceProvider};
 use crate::recorder::{MediaRecorderController, RecorderController};
 use crate::server::{run_ws_server, AppState, DEFAULT_EVENT_CHANNEL_CAPACITY};
+use crate::state_machine::RecordingStateMachine;
 use anyhow::Context;
 use chrono::Utc;
 use pris_ipc::{
     read_runtime_info, remove_runtime_info, write_runtime_info, DaemonRuntimeInfo, PrisEvent,
     SaveClipParams,
+};
+use pris_tracker::{
+    load_default_catalog_and_blocklist, GameMatcher, Win32PreflightInspector, Win32WindowScanner,
 };
 use rand::RngCore;
 use std::fmt::Write as _;
@@ -23,15 +30,18 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
+
+const STATE_MACHINE_TICK_INTERVAL: Duration = Duration::from_millis(1500);
 
 pub struct DaemonHandle {
     pub addr: SocketAddr,
     pub runtime_info: DaemonRuntimeInfo,
     pub db: Arc<Database>,
     pub recorder: Arc<dyn RecorderController>,
+    pub state_machine: Arc<Mutex<RecordingStateMachine>>,
     pub events_tx: broadcast::Sender<PrisEvent>,
     pub shutdown_tx: watch::Sender<bool>,
     pub join_handle: JoinHandle<()>,
@@ -82,13 +92,59 @@ pub async fn start_daemon_with_recorder(
     start_daemon_inner(config, db, recorder, events_tx).await
 }
 
+pub fn spawn_clip_hotkey(
+    keybind: String,
+    recorder: Arc<dyn RecorderController>,
+) -> Option<HotkeyManager> {
+    let last_trigger: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+    let debounce = Duration::from_millis(500);
+    match HotkeyManager::spawn(keybind.clone(), move || {
+        let should_fire = match last_trigger.lock() {
+            Ok(mut guard) => {
+                let now = Instant::now();
+                match *guard {
+                    Some(prev) if now.duration_since(prev) < debounce => false,
+                    _ => {
+                        *guard = Some(now);
+                        true
+                    }
+                }
+            }
+            Err(err) => {
+                warn!("Hotkey debounce mutex poisoned: {err}");
+                false
+            }
+        };
+        if !should_fire {
+            return;
+        }
+        let rec_task = Arc::clone(&recorder);
+        if let Err(err) = std::thread::Builder::new()
+            .name("pris-hotkey-clip".to_string())
+            .spawn(move || {
+                if let Err(err) = rec_task.save_clip(SaveClipParams::default()) {
+                    warn!("Hotkey save_clip failed: {err}");
+                }
+            })
+        {
+            warn!("Failed to spawn hotkey save_clip thread: {err}");
+        }
+    }) {
+        Ok(mgr) => Some(mgr),
+        Err(err) => {
+            warn!("Global hotkey '{keybind}' unavailable: {err}");
+            None
+        }
+    }
+}
+
 async fn start_daemon_inner(
     config: DaemonConfig,
     db: Arc<Database>,
     recorder: Arc<dyn RecorderController>,
     events_tx: broadcast::Sender<PrisEvent>,
 ) -> anyhow::Result<DaemonHandle> {
-
+    let settings = db.load_or_init_settings()?;
     let bind_addr = format!("{}:{}", config.host, config.port);
     let listener = TcpListener::bind(&bind_addr)
         .await
@@ -109,51 +165,33 @@ async fn start_daemon_inner(
     write_runtime_info(&config.data_dir, &runtime_info)
         .context("failed to write daemon.json runtime info")?;
 
-    let hotkey = if let Some(ref keybind) = config.hotkey {
-        let rec = Arc::clone(&recorder);
-        let last_trigger: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
-        let debounce = Duration::from_millis(500);
-        match HotkeyManager::spawn(keybind.clone(), move || {
-            let should_fire = match last_trigger.lock() {
-                Ok(mut guard) => {
-                    let now = Instant::now();
-                    match *guard {
-                        Some(prev) if now.duration_since(prev) < debounce => false,
-                        _ => {
-                            *guard = Some(now);
-                            true
-                        }
-                    }
-                }
-                Err(err) => {
-                    warn!("Hotkey debounce mutex poisoned: {err}");
-                    false
-                }
-            };
-            if !should_fire {
-                return;
-            }
-            let rec_task = Arc::clone(&rec);
-            if let Err(err) = std::thread::Builder::new()
-                .name("pris-hotkey-clip".to_string())
-                .spawn(move || {
-                    if let Err(err) = rec_task.save_clip(SaveClipParams::default()) {
-                        warn!("Hotkey save_clip failed: {err}");
-                    }
-                })
-            {
-                warn!("Failed to spawn hotkey save_clip thread: {err}");
-            }
-        }) {
-            Ok(mgr) => Some(mgr),
-            Err(err) => {
-                warn!("Global hotkey '{keybind}' unavailable: {err}");
-                None
-            }
-        }
+    let hotkey_enabled = config.hotkey.is_some();
+    let hotkey = if let Some(ref fallback_keybind) = config.hotkey {
+        let keybind = if !settings.clip_hotkey.trim().is_empty() {
+            settings.clip_hotkey.clone()
+        } else {
+            fallback_keybind.clone()
+        };
+        spawn_clip_hotkey(keybind, Arc::clone(&recorder))
     } else {
         None
     };
+    let hotkey_mgr = Arc::new(Mutex::new(hotkey));
+
+    let (catalog, blocklist) = load_default_catalog_and_blocklist();
+    if let Err(err) = db.sync_games(&catalog) {
+        warn!("Failed to sync games catalog to SQLite: {err}");
+    }
+    let matcher = GameMatcher::new(catalog, blocklist);
+    let state_machine = Arc::new(Mutex::new(RecordingStateMachine::new(
+        matcher,
+        Arc::new(Win32WindowScanner),
+        Arc::new(Win32PreflightInspector),
+        Arc::new(Win32DiskSpaceProvider),
+        Arc::clone(&recorder),
+        Arc::clone(&db),
+        events_tx.clone(),
+    )));
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let state = Arc::new(AppState {
@@ -164,13 +202,69 @@ async fn start_daemon_inner(
         recorder: Arc::clone(&recorder),
         events_tx: events_tx.clone(),
         shutdown_tx: shutdown_tx.clone(),
+        hotkey_mgr: Arc::clone(&hotkey_mgr),
+        hotkey_enabled,
+        state_machine: Arc::clone(&state_machine),
     });
+
+    // Spawn auto-detection state machine loop + OS lifecycle monitor only in non-synthetic mode.
+    let sm_task = if !config.synthetic {
+        let sm_ref = Arc::clone(&state_machine);
+        let mut sm_shutdown_rx = shutdown_rx.clone();
+        let (os_tx, mut os_rx) = mpsc::unbounded_channel::<OsLifecycleEvent>();
+        let os_monitor = match OsLifecycleMonitor::spawn(os_tx) {
+            Ok(m) => Some(m),
+            Err(err) => {
+                warn!("OS lifecycle monitor unavailable: {err}");
+                None
+            }
+        };
+        Some(tokio::spawn(async move {
+            let start = tokio::time::Instant::now() + STATE_MACHINE_TICK_INTERVAL;
+            let mut ticker = tokio::time::interval_at(start, STATE_MACHINE_TICK_INTERVAL);
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => {
+                        let sm = Arc::clone(&sm_ref);
+                        let _ = tokio::task::spawn_blocking(move || {
+                            if let Ok(mut guard) = sm.lock() {
+                                guard.tick();
+                            }
+                        }).await;
+                    }
+                    Some(ev) = os_rx.recv() => {
+                        let sm = Arc::clone(&sm_ref);
+                        let _ = tokio::task::spawn_blocking(move || {
+                            if let Ok(mut guard) = sm.lock() {
+                                guard.handle_os_event(ev);
+                            }
+                        }).await;
+                    }
+                    _ = sm_shutdown_rx.changed() => {
+                        if *sm_shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some(monitor) = os_monitor {
+                monitor.shutdown();
+            }
+        }))
+    } else {
+        None
+    };
 
     let data_dir = config.data_dir.clone();
     let rec_for_shutdown = Arc::clone(&recorder);
+    let hk_for_shutdown = Arc::clone(&hotkey_mgr);
     let join_handle = tokio::spawn(async move {
         run_ws_server(listener, state, shutdown_rx).await;
-        if let Some(hk) = hotkey {
+        if let Some(task) = sm_task {
+            let _ = task.await;
+        }
+        let hk_opt = hk_for_shutdown.lock().ok().and_then(|mut g| g.take());
+        if let Some(hk) = hk_opt {
             hk.shutdown();
         }
         match tokio::task::spawn_blocking(move || rec_for_shutdown.stop()).await {
@@ -203,6 +297,7 @@ async fn start_daemon_inner(
         runtime_info,
         db,
         recorder,
+        state_machine,
         events_tx,
         shutdown_tx,
         join_handle,

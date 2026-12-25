@@ -106,8 +106,8 @@ fn build_tkhd_box(
     p.extend_from_slice(&(height << 16).to_be_bytes()); // 16.16 fixed-point
 
     let mut out = Vec::with_capacity(96);
-    // flags: 0x03 (track_enabled | track_in_movie) for default track; 0x02 (track_in_movie) for alternates
-    let flags = if is_enabled { 0x03 } else { 0x02 };
+    // flags: 0x03 (track_enabled | track_in_movie) for default track; 0x00 for alternates
+    let flags = if is_enabled { 0x03 } else { 0x00 };
     put_full_box(&mut out, b"tkhd", 0, flags, &p);
     out
 }
@@ -793,7 +793,7 @@ fn build_moov_box(
             plan,
             layout.mdat_data_start,
             layout.use_co64,
-            audio_idx == 0,
+            audio_idx + 1 == audios.len(),
         ));
     }
 
@@ -805,10 +805,17 @@ fn build_moov_box(
 /// Build a complete, playable multi-track ISO-BMFF MP4 file in memory.
 pub fn build_mp4_bytes(slice: &ClipSlice) -> Result<Vec<u8>, MediaError> {
     let video = prepare_video(slice)?;
-    let audios: Vec<PreparedAudio<'_>> = slice
+    let mut non_empty_tracks: Vec<&AudioTrack> = slice
         .audio_tracks
         .iter()
         .filter(|t| !t.packets.is_empty())
+        .collect();
+    if non_empty_tracks.len() > 1 {
+        let default_track = non_empty_tracks.remove(0);
+        non_empty_tracks.push(default_track);
+    }
+    let audios: Vec<PreparedAudio<'_>> = non_empty_tracks
+        .into_iter()
         .enumerate()
         .map(|(i, t)| prepare_audio(t, (i + 2) as u32))
         .collect();
@@ -1118,7 +1125,7 @@ mod tests {
     }
 
     #[test]
-    fn multitrack_audio_enables_only_first_track_as_default() {
+    fn multitrack_audio_places_default_track_last_for_mf() {
         let mut enc = SyntheticMediaEncoder::new(640, 360, 30, 30);
         let (video_packets, mut audio_a) = enc.generate_sequence(2_000, &[1]);
         let audio_b = audio_a.clone();
@@ -1170,9 +1177,13 @@ mod tests {
         let info = inspect_mp4_bytes(&bytes).expect("inspect_mp4_bytes should succeed");
         assert!(info.valid, "inspection errors: {:?}", info.errors);
         assert_eq!(info.audio_tracks.len(), 3);
+        assert_eq!(
+            info.audio_tracks.last().unwrap().handler_name,
+            "Mixed Audio"
+        );
 
         // Scan top-level moov -> trak -> tkhd boxes and verify flags:
-        // video = 0x03, audio #1 = 0x03, audio #2 = 0x02, audio #3 = 0x02.
+        // video = 0x03, alternates = 0x00, last audio ("Mixed Audio") = 0x03.
         let mut off = 0usize;
         let mut tkhd_flags = Vec::new();
         while off + 8 <= bytes.len() {
@@ -1199,6 +1210,6 @@ mod tests {
             }
             off += sz;
         }
-        assert_eq!(tkhd_flags, vec![0x03, 0x03, 0x02, 0x02]);
+        assert_eq!(tkhd_flags, vec![0x03, 0x00, 0x00, 0x03]);
     }
 }

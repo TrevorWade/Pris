@@ -43,6 +43,28 @@ export interface SaveClipResponse {
   clip: ClipRecord | null;
 }
 
+export interface AudioDeviceDto {
+  id: string;
+  name: string;
+  isInput: boolean;
+  isDefault: boolean;
+}
+
+export interface AudioProcessSessionDto {
+  pid: number;
+  processName: string;
+  displayName: string;
+  active: boolean;
+}
+
+export interface SetTargetParams {
+  pid?: number | null;
+  hwnd?: number | null;
+  gameId?: string | null;
+  gameName?: string | null;
+  clear?: boolean;
+}
+
 export type PrisEventHandler = (event: PrisEvent, method: string) => void;
 
 interface JsonRpcMessage<T> {
@@ -260,5 +282,21 @@ export class PrisIpcClient {
 
   listClips(limit = 50, offset = 0): Promise<ClipRecord[]> {
     return this.call<ClipRecord[]>("library.listClips", { limit, offset });
+  }
+
+  listAudioDevices(): Promise<AudioDeviceDto[]> {
+    return this.call<AudioDeviceDto[]>("audio.listDevices");
+  }
+
+  listProcessSessions(): Promise<AudioProcessSessionDto[]> {
+    return this.call<AudioProcessSessionDto[]>("audio.listProcessSessions");
+  }
+
+  setTrackGain(track: "game" | "mic", gainPct: number): Promise<void> {
+    return this.call<void>("audio.setTrackGain", { track, gainPct });
+  }
+
+  setTarget(params: SetTargetParams): Promise<void> {
+    return this.call<void>("recorder.setTarget", params);
   }
 }

@@ -51,6 +51,11 @@ pub enum PrisEvent {
         name: String,
         pid: u32,
     },
+    TargetBlocked {
+        pid: u32,
+        name: String,
+        reason: String,
+    },
     PipelineStats {
         capture_fps: f32,
         encode_fps: f32,

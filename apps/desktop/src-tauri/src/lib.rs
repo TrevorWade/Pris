@@ -5,6 +5,10 @@ use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
+use tauri::Manager;
+
+mod startup;
+mod tray;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -156,13 +160,56 @@ fn open_clip_folder(path: String) -> Result<(), String> {
     Ok(())
 }
 
+#[tauri::command]
+fn get_launch_on_startup() -> Result<bool, String> {
+    startup::is_launch_on_startup_enabled()
+}
+
+#[tauri::command]
+fn set_launch_on_startup(enabled: bool) -> Result<(), String> {
+    startup::set_launch_on_startup(enabled)
+}
+
+#[tauri::command]
+fn set_minimize_to_tray(enabled: bool) {
+    tray::set_minimize_to_tray(enabled);
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    if !tray::try_acquire_single_instance() {
+        return;
+    }
+
+    let start_minimized = std::env::args().any(|a| a == "--minimized");
+
     tauri::Builder::default()
+        .setup(move |app| {
+            if let Err(err) = tray::setup_tray(app.handle()) {
+                eprintln!("Warning: failed to initialize system tray: {err}");
+            }
+            if start_minimized {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.hide();
+                }
+            }
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if !tray::is_quitting() && tray::should_minimize_to_tray() {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             get_daemon_runtime_info,
             ensure_daemon_running,
-            open_clip_folder
+            open_clip_folder,
+            get_launch_on_startup,
+            set_launch_on_startup,
+            set_minimize_to_tray
         ])
         .run(tauri::generate_context!())
         .expect("error while running Pris desktop application");

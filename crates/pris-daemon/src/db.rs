@@ -143,8 +143,39 @@ impl Database {
         self.set_setting(SETTINGS_KEY, &raw)
     }
 
+    pub fn sync_games(&self, catalog: &pris_tracker::GameCatalog) -> Result<(), DbError> {
+        let mut conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        let now = Utc::now().to_rfc3339();
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO games (id, name, rules_json, overrides_json, updated_at)
+                 VALUES (?1, ?2, ?3, '{}', ?4)
+                 ON CONFLICT(id) DO UPDATE SET
+                     name = excluded.name,
+                     rules_json = excluded.rules_json,
+                     updated_at = excluded.updated_at",
+            )?;
+            for game in &catalog.games {
+                let rules_json = serde_json::to_string(&game.rules)?;
+                stmt.execute(params![game.id, game.name, rules_json, now])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn insert_clip(&self, clip: &ClipRecord) -> Result<(), DbError> {
         let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        if let Some(ref game_id) = clip.game_id {
+            if !game_id.trim().is_empty() {
+                conn.execute(
+                    "INSERT OR IGNORE INTO games (id, name, rules_json, overrides_json, updated_at)
+                     VALUES (?1, ?2, '[]', '{}', ?3)",
+                    params![game_id, game_id, Utc::now().to_rfc3339()],
+                )?;
+            }
+        }
         conn.execute(
             "INSERT INTO clips (
                 id, title, file_path, game_id, session_id,
@@ -298,5 +329,37 @@ mod tests {
         let page2 = db.list_clips(1, 1).unwrap();
         assert_eq!(page2.len(), 1);
         assert_eq!(page2[0], c1);
+    }
+
+    #[test]
+    fn insert_clip_with_unknown_game_id_auto_creates_game_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("test.db")).unwrap();
+
+        let mut clip = sample_clip("rl1", "2026-12-25T08:00:00Z", None);
+        clip.game_id = Some("rocket-league".into());
+
+        db.insert_clip(&clip).unwrap();
+        let fetched = db.get_clip("rl1").unwrap().expect("clip should exist");
+        assert_eq!(fetched.game_id, Some("rocket-league".into()));
+    }
+
+    #[test]
+    fn sync_games_populates_catalog_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("test.db")).unwrap();
+
+        let (catalog, _blocklist) = pris_tracker::load_default_catalog_and_blocklist();
+        db.sync_games(&catalog).unwrap();
+
+        let conn = db.conn.lock().unwrap();
+        let name: String = conn
+            .query_row(
+                "SELECT name FROM games WHERE id = ?1",
+                params!["rocket-league"],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!name.trim().is_empty());
     }
 }

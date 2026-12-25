@@ -3,6 +3,17 @@ use std::fs;
 use std::path::Path;
 use thiserror::Error;
 
+pub mod guards;
+pub mod matcher;
+pub mod scanner;
+
+pub use guards::{
+    CaptureModeHint, MockPreflightInspector, PreflightInspector, PreflightReport,
+    Win32PreflightInspector,
+};
+pub use matcher::{load_default_catalog_and_blocklist, GameMatcher, MatchedTarget};
+pub use scanner::{MockWindowScanner, Win32WindowScanner, WindowCandidate, WindowScanner};
+
 #[derive(Debug, Error)]
 pub enum TrackerError {
     #[error("Failed to read tracker config file: {0}")]

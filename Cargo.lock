@@ -2459,6 +2459,7 @@ dependencies = [
  "futures-util",
  "pris-ipc",
  "pris-media",
+ "pris-tracker",
  "rand 0.8.8",
  "rusqlite",
  "serde",
@@ -2482,6 +2483,7 @@ dependencies = [
  "serde_json",
  "tauri",
  "tauri-build",
+ "windows",
 ]
 
 [[package]]
@@ -2533,6 +2535,8 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "tracing",
+ "windows",
 ]
 
 [[package]]
