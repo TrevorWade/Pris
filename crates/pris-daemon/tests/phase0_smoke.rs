@@ -35,6 +35,7 @@ async fn phase0_daemon_auth_migrations_and_rpc_smoke() {
         host: "127.0.0.1".to_string(),
         port: 0,
         data_dir: dir.path().to_path_buf(),
+        ..Default::default()
     };
 
     let handle = start_daemon(cfg).await.unwrap();

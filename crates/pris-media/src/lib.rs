@@ -1,3 +1,9 @@
+pub mod audio;
+pub mod buffer;
+pub mod encode;
+pub mod mux;
+pub mod video;
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -105,6 +111,43 @@ pub trait ClipExporter: Send + Sync {
 
 pub trait SessionWriter: PipelineNode {
     fn add_bookmark(&mut self, timestamp_ms: u64, label: &str) -> Result<(), MediaError>;
+}
+
+/// RAII guard requesting 1 ms multimedia timer resolution on Windows (`timeBeginPeriod(1)`).
+/// Prevents `std::thread::sleep(Duration::from_millis(2))` from sleeping ~15.625 ms on Windows.
+/// No-op on non-Windows targets.
+pub struct HighResTimerGuard {
+    #[cfg(windows)]
+    period_ms: u32,
+}
+
+impl HighResTimerGuard {
+    pub fn new(period_ms: u32) -> Self {
+        let clamped = period_ms.max(1);
+        #[cfg(windows)]
+        unsafe {
+            windows::Win32::Media::timeBeginPeriod(clamped);
+        }
+        Self {
+            #[cfg(windows)]
+            period_ms: clamped,
+        }
+    }
+}
+
+impl Default for HighResTimerGuard {
+    fn default() -> Self {
+        Self::new(1)
+    }
+}
+
+impl Drop for HighResTimerGuard {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        unsafe {
+            windows::Win32::Media::timeEndPeriod(self.period_ms);
+        }
+    }
 }
 
 #[cfg(test)]

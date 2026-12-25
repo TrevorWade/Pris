@@ -36,3 +36,6 @@ pris-media = { path = "crates/pris-media" }
 pris-tracker = { path = "crates/pris-tracker" }
 pris-overlay = { path = "crates/pris-overlay" }
 pris-share = { path = "crates/pris-share" }
+
+[profile.dev.package.pris-media]
+opt-level = 2

@@ -238,6 +238,16 @@ Provides native hardware control over Pris via an official **Elgato Stream Deck 
 >
 > **Next-Phase Swarm Notice**: At the end of every phase's Git Checkpoint, I will explicitly tell you whether the *next* phase is **Swarm Recommended** (and list its suggested parallel tracks) so you can kick off that phase with a swarm (`/teamwork` or `/swarm`) if desired.
 
+### Execution Order (Updated for Daily-Driver Clip Workflow)
+To reach the core hands-off clipping and sharing loop fastest, phases execute in this order:
+1. **Stabilize Phase 1** (fix live capture/encode/MP4 bugs, diagnostics, non-blocking RPC/hotkey, replay UX clarity)
+2. **Phase 2** (Auto-buffering on game detection + toggleable Launch on Windows Startup + System Tray)
+3. **Phase 3** (Clip Hub organized by game/videos/date, in-app playback, timeline & multi-track audio editor, editable settings)
+4. **Phase 5** (Discord & browser link sharing — pulled ahead of Phases 4 & 6 since `F8` Stream Deck macro covers clipping for now)
+5. **Phase 4** (Full-Session Recording, Bookmarks & Native Click-Through Overlay)
+6. **Phase 6** (Native Elgato Stream Deck SDK v2 Plugin & Opt-In Game Events)
+7. **Phase 7** (Hardening & Packaging)
+
 ### Phase 0 — Rust Workspace & Foundation
 - **Execution Mode**: `Single Agent` — sequential workspace bootstrap, shared `Cargo.toml`, `pris-ipc` schema, and SQLite migrations must settle before parallel work begins.
 - Initialize Cargo workspace (`crates/pris-ipc`, `crates/pris-media`, `crates/pris-tracker`, `crates/pris-overlay`, `crates/pris-share`, `crates/pris-daemon`) and **Tauri v2 + React + TypeScript** app (`apps/desktop`).
@@ -274,9 +284,11 @@ Provides native hardware control over Pris via an official **Elgato Stream Deck 
 - **Git Checkpoint**:
   - Verify `git status` and `.gitignore` hygiene (no test MP4 recordings, temp buffers, local DBs, or secrets staged), commit with `phase-1: implement WGC/DXGI capture, WASAPI loopback, ring buffer, and pre/post-roll clip export`, and push to `origin main`.
 
-### Phase 2 — State Machine, Game Detection & Resilience
-- **Execution Mode**: `Swarm Recommended (3 parallel tracks)` — (1) `pris-tracker` matchers/blocklist/game loader, (2) `pris-daemon` state machine & hot-reconfig, (3) Windows OS guards (OpenGL/FSO, hybrid-GPU LUID, elevation, sleep/lock, low disk).
+### Phase 2 — State Machine, Game Detection, Startup/Tray & Resilience
+- **Execution Mode**: `Swarm Recommended (3 parallel tracks)` — (1) `pris-tracker` matchers/blocklist/game loader, (2) `pris-daemon` state machine & hot-reconfig, (3) Windows OS guards (OpenGL/FSO, hybrid-GPU LUID, elevation, sleep/lock, low disk) + **Startup/Tray lifecycle**.
+- Add **Launch on Windows Startup** (toggleable setting in UI/daemon) and **System Tray background running** (minimize/close to tray, single-instance guard, tray status indicator & quick actions).
 - Implement `SelectTarget` → `AttemptRecording` → `Recording` → `Cooldown` state machine with `TargetScore` ranking.
+- Auto-detect running games and buffer silently in memory/disk without saving full sessions — only exporting when the user triggers a clip (`F8` / Stream Deck macro).
 - Implement `pris-tracker` multi-strategy matchers (process name, window class, fuzzy caption, UWP package ID) and blocklist.
 - Add OpenGL/FSO compatibility fallback to DXGI DD, hybrid-GPU LUID check, elevated-target detection, sleep/wake & session lock hooks, low-disk-space guard, GPU-overload preset downgrade, clip/bookmark cooldowns, and hot-reconfiguration.
 - **Automated Checks (Agent)**:
@@ -297,6 +309,7 @@ Provides native hardware control over Pris via an official **Elgato Stream Deck 
 - Implement clip library gallery (grid/list, game/tag/date filters, search, hover previews, generated thumbnails & storyboard scrubbers).
 - Build non-destructive timeline editor (trim, split, audio-track mute/gain mixing, preview playback, FFmpeg export to MP4).
 - Build settings UI (capture mode, codec/bitrate/FPS/resolution, buffer length & storage backend, **pre-roll / post-roll clip duration** globally, per game, and per hotkey, per-game overrides, audio device & per-process routing, hotkeys).
+- **Side note — Mic Noise Suppression**: Add optional built-in local voice suppression (e.g., RNNoise / noise gate) on the mic track — since Discord doesn't expose its Krisp-processed mic output as a separate Windows audio device — plus selecting any virtual/processed mic device in Settings.
 - **Automated Checks (Agent)**:
   - `npm run build`, TypeScript check, ESLint, and UI component tests pass (`vitest` / React Testing Library).
   - Daemon integration test verifies `library.trimClip`, `generateThumbnail`, and `generateStoryboard` produce valid outputs with `ffprobe` while leaving the source MP4 hash unchanged (non-destructive).

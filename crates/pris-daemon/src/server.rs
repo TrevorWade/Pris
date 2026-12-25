@@ -1,28 +1,68 @@
 use crate::db::Database;
+use crate::recorder::{RecorderController, RecorderError, StartRecorderParams};
 use futures_util::{SinkExt, StreamExt};
 use pris_ipc::protocol::error_codes;
 use pris_ipc::{
     extract_bearer_token, DaemonHealthResponse, DaemonStatusResponse, DaemonVersionResponse,
-    JsonRpcError, JsonRpcRequest, JsonRpcResponse, PrisSettings, RecorderStateKind,
-    IPC_PROTOCOL_VERSION,
+    JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, PrisEvent, PrisSettings,
+    SaveClipParams, IPC_PROTOCOL_VERSION,
 };
+use serde::Deserialize;
 use serde_json::Value;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio_tungstenite::accept_hdr_async;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tokio_tungstenite::tungstenite::http::StatusCode;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, info, warn};
 
+pub const DEFAULT_EVENT_CHANNEL_CAPACITY: usize = 256;
+
 pub struct AppState {
     pub token: String,
     pub version: String,
     pub started_at: Instant,
     pub db: Arc<Database>,
+    pub recorder: Arc<dyn RecorderController>,
+    pub events_tx: broadcast::Sender<PrisEvent>,
     pub shutdown_tx: watch::Sender<bool>,
+}
+
+pub fn event_notification_method(event: &PrisEvent) -> &'static str {
+    match event {
+        PrisEvent::StateChanged { .. } => "events.stateChanged",
+        PrisEvent::ClipPending { .. } => "events.clipPending",
+        PrisEvent::ClipSaved { .. } => "events.clipSaved",
+        PrisEvent::BookmarkAdded { .. } => "events.bookmarkAdded",
+        PrisEvent::SharePublished { .. } => "events.sharePublished",
+        PrisEvent::ShareRevoked { .. } => "events.shareRevoked",
+        PrisEvent::MicMuteChanged { .. } => "events.micMuteChanged",
+        PrisEvent::DiskLow { .. } => "events.diskLow",
+        PrisEvent::GpuOverload { .. } => "events.gpuOverload",
+        PrisEvent::TargetDetected { .. } => "events.targetDetected",
+        PrisEvent::PipelineStats { .. } => "events.pipelineStats",
+    }
+}
+
+pub fn event_to_notification(event: &PrisEvent) -> Option<String> {
+    let params = match serde_json::to_value(event) {
+        Ok(v) => v,
+        Err(err) => {
+            warn!("Failed to serialize event payload: {err}");
+            return None;
+        }
+    };
+    let notification = JsonRpcNotification::new(event_notification_method(event), Some(params));
+    match serde_json::to_string(&notification) {
+        Ok(s) => Some(s),
+        Err(err) => {
+            warn!("Failed to serialize event notification: {err}");
+            None
+        }
+    }
 }
 
 pub async fn run_ws_server(
@@ -82,47 +122,103 @@ async fn handle_connection(stream: TcpStream, peer: std::net::SocketAddr, state:
     };
 
     debug!("Authenticated WebSocket client connected: {peer}");
+    let mut events_rx = state.events_tx.subscribe();
+    let (rpc_tx, mut rpc_rx) = mpsc::unbounded_channel::<String>();
     let (mut sink, mut source) = ws_stream.split();
 
-    while let Some(msg_res) = source.next().await {
-        let msg = match msg_res {
-            Ok(m) => m,
-            Err(err) => {
-                debug!("WebSocket read error from {peer}: {err}");
-                break;
-            }
-        };
-
-        match msg {
-            Message::Text(text) => {
-                let response = dispatch_text(&text, &state);
-                if let Ok(payload) = serde_json::to_string(&response) {
-                    if sink.send(Message::Text(payload.into())).await.is_err() {
+    loop {
+        tokio::select! {
+            msg_opt = source.next() => {
+                let msg = match msg_opt {
+                    Some(Ok(m)) => m,
+                    Some(Err(err)) => {
+                        debug!("WebSocket read error from {peer}: {err}");
                         break;
                     }
+                    None => break,
+                };
+
+                match msg {
+                    Message::Text(text) => {
+                        let st = Arc::clone(&state);
+                        let tx = rpc_tx.clone();
+                        dispatch_async(text.to_string(), st, tx);
+                    }
+                    Message::Ping(data) => {
+                        if let Err(err) = sink.send(Message::Pong(data)).await {
+                            warn!("WebSocket Pong send error to {peer}: {err}");
+                            break;
+                        }
+                    }
+                    Message::Close(_) => break,
+                    _ => {}
                 }
             }
-            Message::Ping(data) => {
-                if sink.send(Message::Pong(data)).await.is_err() {
+            Some(payload) = rpc_rx.recv() => {
+                if let Err(err) = sink.send(Message::Text(payload.into())).await {
+                    warn!("WebSocket RPC response send error to {peer}: {err}");
                     break;
                 }
             }
-            Message::Close(_) => break,
-            _ => {}
+            ev_res = events_rx.recv() => {
+                match ev_res {
+                    Ok(ev) => {
+                        if let Some(payload) = event_to_notification(&ev) {
+                            if let Err(err) = sink.send(Message::Text(payload.into())).await {
+                                warn!("WebSocket event send error to {peer}: {err}");
+                                break;
+                            }
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        debug!("WS client {peer} lagged behind event broadcast by {skipped} events");
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
         }
     }
 
     debug!("WebSocket client disconnected: {peer}");
 }
 
-fn dispatch_text(raw: &str, state: &AppState) -> JsonRpcResponse {
-    let req: JsonRpcRequest = match serde_json::from_str(raw) {
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ListClipsParams {
+    limit: Option<u32>,
+    offset: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GetClipParams {
+    id: String,
+}
+
+fn send_rpc_response(tx: &mpsc::UnboundedSender<String>, response: &JsonRpcResponse) {
+    match serde_json::to_string(response) {
+        Ok(payload) => {
+            if tx.send(payload).is_err() {
+                debug!("WS client disconnected before RPC response could be delivered");
+            }
+        }
+        Err(err) => {
+            warn!("Failed to serialize JSON-RPC response: {err}");
+        }
+    }
+}
+
+fn dispatch_async(raw: String, state: Arc<AppState>, tx: mpsc::UnboundedSender<String>) {
+    let req: JsonRpcRequest = match serde_json::from_str(&raw) {
         Ok(r) => r,
         Err(err) => {
-            return JsonRpcResponse::err(
+            warn!("JSON-RPC parse error: {err}");
+            let resp = JsonRpcResponse::err(
                 Value::Null,
                 JsonRpcError::new(error_codes::PARSE_ERROR, format!("Parse error: {err}")),
             );
+            send_rpc_response(&tx, &resp);
+            return;
         }
     };
 
@@ -136,18 +232,69 @@ fn dispatch_text(raw: &str, state: &AppState) -> JsonRpcResponse {
                 arch: std::env::consts::ARCH.to_string(),
                 pid: std::process::id(),
             };
-            to_ok_response(id, &payload)
+            send_rpc_response(&tx, &to_ok_response(id, &payload));
         }
         "daemon.status" => {
+            let stats = state.recorder.stats();
             let payload = DaemonStatusResponse {
-                state: RecorderStateKind::Idle,
-                active_game: None,
+                state: stats.state,
+                active_game: stats.active_game,
                 uptime_sec: state.started_at.elapsed().as_secs(),
-                fps: 0.0,
-                dropped_frames: 0,
+                fps: stats.encode_fps,
+                dropped_frames: stats.dropped_frames,
             };
-            to_ok_response(id, &payload)
+            send_rpc_response(&tx, &to_ok_response(id, &payload));
         }
+        "daemon.shutdown" => {
+            let _ = state.shutdown_tx.send(true);
+            send_rpc_response(
+                &tx,
+                &JsonRpcResponse::ok(id, serde_json::json!({ "shuttingDown": true })),
+            );
+        }
+        "recorder.getStats" => {
+            send_rpc_response(&tx, &to_ok_response(id, &state.recorder.stats()));
+        }
+        "daemon.health"
+        | "settings.get"
+        | "settings.update"
+        | "recorder.start"
+        | "recorder.stop"
+        | "recorder.saveClip"
+        | "audio.listDevices"
+        | "audio.listProcessSessions"
+        | "library.listClips"
+        | "library.getClip" => {
+            let method = req.method.clone();
+            tokio::spawn(async move {
+                let res = tokio::task::spawn_blocking(move || dispatch_blocking(req, &state)).await;
+                let response = match res {
+                    Ok(resp) => resp,
+                    Err(err) => {
+                        warn!(method = %method, "Blocking RPC task panicked or failed to join: {err}");
+                        JsonRpcResponse::err(
+                            id,
+                            JsonRpcError::internal(format!("RPC task failed: {err}")),
+                        )
+                    }
+                };
+                send_rpc_response(&tx, &response);
+            });
+        }
+        other => {
+            warn!(method = %other, "Unknown JSON-RPC method");
+            send_rpc_response(
+                &tx,
+                &JsonRpcResponse::err(id, JsonRpcError::method_not_found(other)),
+            );
+        }
+    }
+}
+
+fn dispatch_blocking(req: JsonRpcRequest, state: &AppState) -> JsonRpcResponse {
+    let id = req.id.clone();
+    let method = req.method.clone();
+    let response = match method.as_str() {
         "daemon.health" => match state.db.schema_version() {
             Ok(schema_version) => to_ok_response(
                 id,
@@ -159,10 +306,6 @@ fn dispatch_text(raw: &str, state: &AppState) -> JsonRpcResponse {
             ),
             Err(err) => JsonRpcResponse::err(id, JsonRpcError::internal(err.to_string())),
         },
-        "daemon.shutdown" => {
-            let _ = state.shutdown_tx.send(true);
-            JsonRpcResponse::ok(id, serde_json::json!({ "shuttingDown": true }))
-        }
         "settings.get" => match state.db.load_or_init_settings() {
             Ok(settings) => to_ok_response(id, &settings),
             Err(err) => JsonRpcResponse::err(id, JsonRpcError::internal(err.to_string())),
@@ -191,7 +334,99 @@ fn dispatch_text(raw: &str, state: &AppState) -> JsonRpcResponse {
                 Err(err) => JsonRpcResponse::err(id, JsonRpcError::internal(err.to_string())),
             }
         }
+        "recorder.start" => {
+            let params: StartRecorderParams = match parse_optional_params(req.params) {
+                Ok(p) => p,
+                Err(err) => return JsonRpcResponse::err(id, err),
+            };
+            match state.recorder.start(params) {
+                Ok(stats) => to_ok_response(id, &stats),
+                Err(err) => JsonRpcResponse::err(id, recorder_error_to_rpc(err)),
+            }
+        }
+        "recorder.stop" => match state.recorder.stop() {
+            Ok(res) => to_ok_response(id, &res),
+            Err(err) => JsonRpcResponse::err(id, recorder_error_to_rpc(err)),
+        },
+        "recorder.saveClip" => {
+            let params: SaveClipParams = match parse_optional_params(req.params) {
+                Ok(p) => p,
+                Err(err) => return JsonRpcResponse::err(id, err),
+            };
+            match state.recorder.save_clip(params) {
+                Ok(res) => to_ok_response(id, &res),
+                Err(err) => JsonRpcResponse::err(id, recorder_error_to_rpc(err)),
+            }
+        }
+        "audio.listDevices" => match state.recorder.list_audio_devices() {
+            Ok(devices) => to_ok_response(id, &devices),
+            Err(err) => JsonRpcResponse::err(id, recorder_error_to_rpc(err)),
+        },
+        "audio.listProcessSessions" => match state.recorder.list_process_sessions() {
+            Ok(sessions) => to_ok_response(id, &sessions),
+            Err(err) => JsonRpcResponse::err(id, recorder_error_to_rpc(err)),
+        },
+        "library.listClips" => {
+            let params: ListClipsParams = match parse_optional_params(req.params) {
+                Ok(p) => p,
+                Err(err) => return JsonRpcResponse::err(id, err),
+            };
+            let limit = params.limit.unwrap_or(50).min(500);
+            let offset = params.offset.unwrap_or(0);
+            match state.db.list_clips(limit, offset) {
+                Ok(clips) => to_ok_response(id, &clips),
+                Err(err) => JsonRpcResponse::err(id, JsonRpcError::internal(err.to_string())),
+            }
+        }
+        "library.getClip" => {
+            let raw_params = match req.params {
+                Some(p) => p,
+                None => {
+                    return JsonRpcResponse::err(
+                        id,
+                        JsonRpcError::invalid_params("library.getClip requires { id }"),
+                    );
+                }
+            };
+            let params: GetClipParams = match serde_json::from_value(raw_params) {
+                Ok(p) => p,
+                Err(err) => {
+                    return JsonRpcResponse::err(
+                        id,
+                        JsonRpcError::invalid_params(format!("Invalid params: {err}")),
+                    );
+                }
+            };
+            match state.db.get_clip(&params.id) {
+                Ok(clip) => to_ok_response(id, &clip),
+                Err(err) => JsonRpcResponse::err(id, JsonRpcError::internal(err.to_string())),
+            }
+        }
         other => JsonRpcResponse::err(id, JsonRpcError::method_not_found(other)),
+    };
+
+    if let Some(ref err) = response.error {
+        warn!(method = %method, code = err.code, message = %err.message, "RPC call returned error");
+    }
+    response
+}
+
+fn parse_optional_params<T>(params: Option<Value>) -> Result<T, JsonRpcError>
+where
+    T: Default + for<'de> Deserialize<'de>,
+{
+    match params {
+        None | Some(Value::Null) => Ok(T::default()),
+        Some(v) => serde_json::from_value(v)
+            .map_err(|err| JsonRpcError::invalid_params(format!("Invalid params: {err}"))),
+    }
+}
+
+fn recorder_error_to_rpc(err: RecorderError) -> JsonRpcError {
+    match err {
+        RecorderError::NotReady(msg) => JsonRpcError::new(error_codes::NOT_READY, msg),
+        RecorderError::InvalidParams(msg) => JsonRpcError::invalid_params(msg),
+        RecorderError::Failed(msg) => JsonRpcError::internal(msg),
     }
 }
 
